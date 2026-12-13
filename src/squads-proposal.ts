@@ -210,12 +210,22 @@ export async function buildUnsignedSquadsRebalanceAndMemo(params: {
   proposerPubkey: string
   vaultIndex?: number
   canonicalMemoJson: string
+  rebalanceDirective?: {
+    primaryTrimMint: string | null
+    primaryTrimSymbol: string | null
+    recommendedTrimUsd: number
+    usdcDeficitUsd: number
+    nominalNavUsd: number
+    realizableExitNavUsd: number
+    trimRawUnits?: string | null
+  }
   innerInstructions?: TransactionInstruction[]
   innerLookupTables?: AddressLookupTableAccount[]
   rpcUrl?: string
+  jupiterApiKey?: string
 }) {
   const rpcUrl = params.rpcUrl || 'https://solana-rpc.publicnode.com'
-  const connection = new Connection(rpcUrl, 'confirmed')
+  const isDevnet = rpcUrl.includes('devnet')
   const multisigPda = new PublicKey(params.multisigPda)
   const proposerPubkey = new PublicKey(params.proposerPubkey)
   const vaultIndex = params.vaultIndex ?? 0
@@ -235,16 +245,134 @@ export async function buildUnsignedSquadsRebalanceAndMemo(params: {
 
   const blockhash = await fetchRecentBlockhash(rpcUrl)
 
-  const innerIxs =
-    params.innerInstructions && params.innerInstructions.length > 0
-      ? params.innerInstructions
-      : [
-          SystemProgram.transfer({
-            fromPubkey: vaultPda,
-            toPubkey: vaultPda,
-            lamports: 0,
-          }),
-        ]
+  // Construct real inner vault instructions:
+  // 1) Caller-supplied instructions if provided
+  // 2) On Mainnet when rebalance trim target exists: attempt compact single-hop Jupiter Swap V2 direct-route swap
+  //    (fitting within the 1,232B Solana v0 packet ceiling alongside proposalCreate + SPL Memo v2)
+  // 3) Fallback / Devnet: Vault-0-signed SPL Memo v2 Governance Execution Directive (NEVER a hollow 0-lamport self-transfer!)
+  let proposalPayloadKind: 'atomic_jupiter_swap' | 'vault_signed_rebalance_order' | 'custom_inner_ixs' =
+    'vault_signed_rebalance_order'
+  let innerDirective: string | null = null
+  let innerIxs: TransactionInstruction[] = []
+
+  if (params.innerInstructions && params.innerInstructions.length > 0) {
+    innerIxs = params.innerInstructions
+    proposalPayloadKind = 'custom_inner_ixs'
+  } else {
+    const dir = params.rebalanceDirective
+    let attemptedJupiterSwapIxs: TransactionInstruction[] | null = null
+
+    if (
+      !isDevnet &&
+      dir?.primaryTrimMint &&
+      dir.trimRawUnits &&
+      /^\d+$/.test(dir.trimRawUnits) &&
+      dir.trimRawUnits !== '0'
+    ) {
+      try {
+        const headers: Record<string, string> = { Accept: 'application/json' }
+        if (params.jupiterApiKey) headers['x-api-key'] = params.jupiterApiKey
+        const orderUrl = `https://api.jup.ag/swap/v2/order?inputMint=${encodeURIComponent(dir.primaryTrimMint)}&outputMint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&amount=${dir.trimRawUnits}&taker=${vaultPda.toBase58()}`
+        const jRes = await fetch(orderUrl, { headers })
+        if (jRes.ok) {
+          const jData: any = await jRes.json()
+          if (typeof jData?.transaction === 'string' && jData.transaction.length > 32) {
+            const jTx = VersionedTransaction.deserialize(Buffer.from(jData.transaction, 'base64'))
+            // Only extract inner instructions directly when no unresolvable ALTs are needed
+            if (jTx.message.addressTableLookups.length === 0) {
+              const keys = jTx.message.staticAccountKeys
+              const decompiled = jTx.message.compiledInstructions
+                .filter((ci) => {
+                  const prog = keys[ci.programIdIndex]?.toBase58()
+                  return prog !== 'ComputeBudget111111111111111111111111111111'
+                })
+                .map(
+                  (ci) =>
+                    new TransactionInstruction({
+                      programId: keys[ci.programIdIndex],
+                      keys: ci.accountKeyIndexes.map((idx) => ({
+                        pubkey: keys[idx],
+                        isSigner: jTx.message.isAccountSigner(idx),
+                        isWritable: jTx.message.isAccountWritable(idx),
+                      })),
+                      data: Buffer.from(ci.data),
+                    }),
+                )
+              if (decompiled.length > 0 && decompiled.length <= 4) {
+                attemptedJupiterSwapIxs = decompiled
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through cleanly to vault-signed execution directive
+      }
+    }
+
+    const sym = (dir?.primaryTrimSymbol || 'SPL').slice(0, 12)
+    const trimUsd = Math.round(dir?.recommendedTrimUsd ?? 0)
+    const defUsd = Math.round(dir?.usdcDeficitUsd ?? 0)
+    const navUsd = Math.round(dir?.nominalNavUsd ?? 0)
+    const exitUsd = Math.round(dir?.realizableExitNavUsd ?? navUsd)
+    innerDirective = `LG1|SQUADS_EXEC_ORDER|SELL:${sym}:$${trimUsd}->USDC|DEFICIT:$${defUsd}|NAV:$${navUsd}|EXIT:$${exitUsd}|TX:${nextTxIndex.toString()}`
+
+    const vaultSignedDirectiveIx = new TransactionInstruction({
+      programId: SPL_MEMO_V2_PROGRAM_ID,
+      keys: [{ pubkey: vaultPda, isSigner: true, isWritable: false }],
+      data: Buffer.from(innerDirective, 'utf8'),
+    })
+
+    if (attemptedJupiterSwapIxs) {
+      // Test packet ceiling (<= 1,232 bytes) before committing to atomic swap inside single v0 tx
+      try {
+        const testInner = new TransactionMessage({
+          payerKey: vaultPda,
+          recentBlockhash: blockhash,
+          instructions: attemptedJupiterSwapIxs,
+        })
+        const testVaultTx = multisig.instructions.vaultTransactionCreate({
+          multisigPda,
+          transactionIndex: nextTxIndex,
+          creator: proposerPubkey,
+          vaultIndex,
+          ephemeralSigners: 0,
+          transactionMessage: testInner,
+          memo: 'LedgerGuard CFO atomic Jupiter Swap V2 rebalance',
+        })
+        const testProp = multisig.instructions.proposalCreate({
+          multisigPda,
+          transactionIndex: nextTxIndex,
+          creator: proposerPubkey,
+          isDraft: false,
+        })
+        const testMemo = new TransactionInstruction({
+          programId: SPL_MEMO_V2_PROGRAM_ID,
+          keys: [],
+          data: Buffer.from(params.canonicalMemoJson, 'utf8'),
+        })
+        const testBytes = new VersionedTransaction(
+          new TransactionMessage({
+            payerKey: proposerPubkey,
+            recentBlockhash: blockhash,
+            instructions: [testVaultTx, testProp, testMemo],
+          }).compileToV0Message(),
+        ).serialize().length
+        if (testBytes <= 1232) {
+          innerIxs = attemptedJupiterSwapIxs
+          proposalPayloadKind = 'atomic_jupiter_swap'
+        } else {
+          innerIxs = [vaultSignedDirectiveIx]
+          proposalPayloadKind = 'vault_signed_rebalance_order'
+        }
+      } catch {
+        innerIxs = [vaultSignedDirectiveIx]
+        proposalPayloadKind = 'vault_signed_rebalance_order'
+      }
+    } else {
+      innerIxs = [vaultSignedDirectiveIx]
+      proposalPayloadKind = 'vault_signed_rebalance_order'
+    }
+  }
 
   const innerMessage = new TransactionMessage({
     payerKey: vaultPda,
@@ -260,7 +388,10 @@ export async function buildUnsignedSquadsRebalanceAndMemo(params: {
     ephemeralSigners: 0,
     transactionMessage: innerMessage,
     addressLookupTableAccounts: params.innerLookupTables,
-    memo: 'LedgerGuard MCP deterministic treasury rebalance proposal',
+    memo:
+      proposalPayloadKind === 'atomic_jupiter_swap'
+        ? 'LedgerGuard CFO atomic Jupiter Swap V2 rebalance'
+        : 'LedgerGuard CFO vault-signed rebalance execution directive',
   })
 
   const ixProposal = multisig.instructions.proposalCreate({
@@ -298,6 +429,8 @@ export async function buildUnsignedSquadsRebalanceAndMemo(params: {
   return {
     multisigPda: multisigPda.toBase58(),
     multisigLiveOnchain,
+    proposalPayloadKind,
+    innerDirective,
     vaultPda: vaultPda.toBase58(),
     transactionIndex: nextTxIndex.toString(),
     transactionPda: transactionPda.toBase58(),

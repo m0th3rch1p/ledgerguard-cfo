@@ -806,16 +806,16 @@ export async function auditSolanaTreasury(params: {
   const squads = await resolveSquadsMultisigOrVault({ address: params.wallet, vaultIndex: 0, rpcUrl })
   const targetVault = squads.vaultPda
 
-  // Paired 30-day ISO window for CoinGecko Dec 1 /transfers (both `from` and `to` required; <=30 days)
-  const toIso = new Date().toISOString().slice(0, 16)
-  const fromIso = new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 16)
+  // Paired 30-day integer UNIX timestamps for CoinGecko Dec 1 /transfers (avoids timezone ambiguity; <=30 days)
+  const toUnix = Math.floor(Date.now() / 1000)
+  const fromUnix = toUnix - 29 * 86_400
 
   const [balRes, pnlRes, xferRes, sigsRes] = await Promise.all([
     cgGet(key, `/onchain/wallets/${targetVault}/balances?networks=solana&per_page=100`),
     cgGet(key, `/onchain/wallets/${targetVault}/pnl?networks=solana`),
     cgGet(
       key,
-      `/onchain/networks/solana/wallets/${targetVault}/transfers?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&per_page=100`,
+      `/onchain/networks/solana/wallets/${targetVault}/transfers?from=${fromUnix}&to=${toUnix}&per_page=100`,
     ),
     fetchJson(rpcUrl, {
       method: 'POST',
@@ -836,6 +836,7 @@ export async function auditSolanaTreasury(params: {
     mint: string
     symbol: string
     balance: number
+    balanceRaw: string | null
     decimals: number | null
     priceUsd: number | null
     valueUsd: number | null
@@ -854,13 +855,21 @@ export async function auditSolanaTreasury(params: {
       const a = r?.attributes || r || {}
       const decimals = asNum(a.decimals)
       const parsedBal = asNum(a.balance ?? a.amount)
-      const rawBal = asNum(a.balance_raw)
+      const rawStr =
+        typeof a.balance_raw === 'string' && /^\d+$/.test(a.balance_raw.trim())
+          ? a.balance_raw.trim()
+          : typeof a.balance_raw === 'number' && Number.isSafeInteger(a.balance_raw)
+            ? String(a.balance_raw)
+            : null
+      const rawBalNum = asNum(a.balance_raw)
       const rawMint = String(a.token_address || a.contract_address || a.mint_address || a.address || '')
       const isNativeSol = a.token_type === 'native' || rawMint === '11111111111111111111111111111111' || rawMint === ''
       return {
         mint: isNativeSol ? WSOL_MINT : rawMint,
         symbol: String(a.symbol || a.token_symbol || (isNativeSol ? 'SOL' : 'SPL')).toUpperCase(),
-        balance: parsedBal !== null ? parsedBal : rawBal !== null && decimals && decimals > 0 ? rawBal / 10 ** decimals : 0,
+        balance:
+          parsedBal !== null ? parsedBal : rawBalNum !== null && decimals && decimals > 0 ? rawBalNum / 10 ** decimals : 0,
+        balanceRaw: rawStr,
         decimals,
         priceUsd: asNum(a.price_usd),
         valueUsd: asNum(a.value_usd ?? a.usd_value),
@@ -882,6 +891,7 @@ export async function auditSolanaTreasury(params: {
           mint: WSOL_MINT,
           symbol: 'SOL',
           balance: Math.round(solBal * 10000) / 10000,
+          balanceRaw: String(lamports),
           decimals: 9,
           priceUsd: solPrice,
           valueUsd: solPrice !== null ? Math.round(solBal * solPrice * 100) / 100 : null,
@@ -926,13 +936,23 @@ export async function auditSolanaTreasury(params: {
       const rpcInfo = await fetchSplAuthorities(h.mint, rpcUrl)
       if (rpcInfo.ok) rpcInspected = true
       const dec = rpcInfo.decimals ?? h.decimals ?? (h.symbol === 'SOL' ? 9 : 6)
-      const mult = rpcInfo.scaledUiAmountMultiplier ?? 1
-      const effectiveBal = h.balance * mult
       let realizableExitUsd: number | null = h.valueUsd
       let exitQuoteSource = 'coingecko_spot'
 
-      if (effectiveBal > 0 && dec !== null) {
-        const rawUnits = BigInt(Math.max(1, Math.round(effectiveBal * 10 ** Math.min(dec, 9))))
+      // Precision fix: pass exact integer BigInt(balance_raw) directly into Jupiter Swap V2
+      // (avoids Number.MAX_SAFE_INTEGER overflow on >90B meme bags AND avoids scaling raw SPL units by xStocks UI multiplier)
+      let rawUnits: bigint | null = null
+      if (h.balanceRaw && /^\d+$/.test(h.balanceRaw) && h.balanceRaw !== '0') {
+        rawUnits = BigInt(h.balanceRaw)
+      } else if (h.balance > 0 && dec !== null) {
+        const wholeStr = h.balance.toFixed(Math.min(dec, 9))
+        const [intPart, fracPart = ''] = wholeStr.split('.')
+        const paddedFrac = fracPart.padEnd(dec, '0').slice(0, dec)
+        const combined = `${intPart}${paddedFrac}`.replace(/^0+/, '') || '0'
+        if (combined !== '0') rawUnits = BigInt(combined)
+      }
+
+      if (rawUnits && rawUnits > 0n) {
         const q = await quoteJupiterSwapV2ToUsdc({
           inputMint: h.mint,
           rawUnits,
@@ -963,7 +983,7 @@ export async function auditSolanaTreasury(params: {
   if (jupUsed) endpointsUsed.push('api.jup.ag/swap/v2/order')
   if (rpcInspected) endpointsUsed.push('solana-rpc:getAccountInfo(token2022/xStocks)')
 
-  // Step 3: 30-Day SPL Transfer Burn Rate & Runway (deduplicated on tx_hash)
+  // Step 3: 30-Day SPL Transfer Burn Rate & Runway (deduplicated on tx_hash + fallback pricing for fully depleted tokens!)
   const xferRows: any[] = Array.isArray(xferRes.data?.data) ? xferRes.data.data : []
   let inCount = 0
   let outCount = 0
@@ -971,6 +991,33 @@ export async function auditSolanaTreasury(params: {
   const seenOutTx = new Set<string>()
   const uniqueTxs = new Set<string>()
   if (xferRes.data) endpointsUsed.push(xferRes.source)
+
+  // Batch-price any outgoing transfer mints no longer present in current holdings (e.g., fully spent SPL reserves)
+  const missingOutMints = new Set<string>()
+  for (const row of xferRows) {
+    const a = row?.attributes || {}
+    if (String(a.direction || '').toLowerCase() === 'out') {
+      const m = String(a.token_address || '')
+      if (m && isSolanaPubkey(m) && !priceByMint.has(m)) {
+        missingOutMints.add(m)
+      }
+    }
+  }
+  if (missingOutMints.size > 0) {
+    const csv = Array.from(missingOutMints).slice(0, 20).join(',')
+    const pxRes = await cgGet(
+      key,
+      `/simple/token_price/solana?contract_addresses=${encodeURIComponent(csv)}&vs_currencies=usd`,
+      `https://api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses=${encodeURIComponent(csv)}&vs_currencies=usd`,
+    )
+    if (pxRes.data && typeof pxRes.data === 'object') {
+      endpointsUsed.push(pxRes.source)
+      for (const [addr, obj] of Object.entries(pxRes.data as Record<string, any>)) {
+        const usd = asNum(obj?.usd)
+        if (usd !== null && usd > 0) priceByMint.set(addr, usd)
+      }
+    }
+  }
 
   for (const row of xferRows) {
     const a = row?.attributes || {}

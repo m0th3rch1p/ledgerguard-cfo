@@ -7,6 +7,7 @@ import {
 } from '../src/treasury-auditor.ts'
 import { buildCanonicalMemoV2 } from '../src/squads-proposal.ts'
 import { buildG4SubscribeFrames, parseG4Event } from '../src/g4-sentinel.ts'
+import { renderTreasuryCardSvg } from '../src/card-svg.ts'
 
 test('validates Solana base58 pubkeys strictly', () => {
   assert.equal(isSolanaPubkey('JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN'), true)
@@ -156,4 +157,34 @@ test('encodes double-serialized CoinGecko G4 OnchainNewToken frames and parses e
   assert.ok(ev)
   assert.equal(ev.ty, 'launchpad_graduated')
   assert.equal(ev.tsy, 'GRAD')
+})
+
+test('renders crisp 600x600 SVG CFO Blink card with Squads M-of-N badge, haircut bps, and CoinGecko attribution', () => {
+  const rep = scoreTreasuryDeterministically({
+    wallet: '5uQ5bHd37dezXPcRaWNYiPfYYXyr2vcgUR5ogJZeC4NP',
+    squads: {
+      isSquadsMultisig: true,
+      inputAddress: 'DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT',
+      multisigPda: 'DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT',
+      vaultPda: '5uQ5bHd37dezXPcRaWNYiPfYYXyr2vcgUR5ogJZeC4NP',
+      vaultIndex: 0,
+      threshold: 2,
+      membersCount: 3,
+      transactionIndex: '3',
+      staleTransactionIndex: '0',
+    },
+    holdings: [
+      { mint: 'FUWA4W5jqJgmyUjr2BaxWDu1pD4zkj7HXSDo5zTqpump', symbol: 'NEMO', balance: 1000, valueUsd: 2466, realizableExitUsd: 1819.6 },
+    ],
+    realizedPnlUsd: null,
+    unrealizedPnlUsd: null,
+    mode: 'analyst_live',
+    endpointsUsed: ['pro-api.coingecko.com/api/v3/onchain/wallets/balances'],
+  })
+  const svg = renderTreasuryCardSvg(rep)
+  assert.ok(svg.startsWith('<svg'))
+  assert.ok(svg.includes('width="600" height="600"'))
+  assert.ok(svg.includes('SQUADS V4 • 2-OF-3'))
+  assert.ok(svg.includes('2621 bps'))
+  assert.ok(svg.includes('Data provided by CoinGecko API'))
 })
