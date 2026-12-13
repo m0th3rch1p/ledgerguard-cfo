@@ -1,4 +1,9 @@
 import { Connection, PublicKey } from '@solana/web3.js'
+import {
+  buildCanonicalMemoV2,
+  type ResolvedSquadsInfo,
+  resolveSquadsMultisigOrVault,
+} from './squads-proposal.ts'
 
 export interface GroundedMetric<T> {
   value: T | null
@@ -19,18 +24,25 @@ export interface TokenRiskReport {
   mint: string
   symbol: string
   name: string
-  verdict: 'PASS' | 'WARN' | 'FAIL'
+  mode: 'analyst_live' | 'demo_fallback'
+  verdict: 'PASS' | 'WARN' | 'FAIL' | 'UNVERIFIED'
   riskScore: number // 0 = safest, 100 = highest risk
   priceUsd: GroundedMetric<number>
   liquidityUsd: GroundedMetric<number>
   fdvUsd: GroundedMetric<number>
   volume24hUsd: GroundedMetric<number>
   top10HolderPct: GroundedMetric<number>
+  poolVaultsExcludedCount: number
   gtScore: GroundedMetric<number>
   mintAuthority: GroundedMetric<string | null>
   freezeAuthority: GroundedMetric<string | null>
+  permanentDelegate: GroundedMetric<string | null>
+  transferFeeBps: GroundedMetric<number>
+  xStocksScaledUiMultiplier: GroundedMetric<number>
   exitDepth: ExitDepthScenario[]
   flags: string[]
+  memoDigest: string
+  endpointsUsed: string[]
   attribution: {
     text: string
     url: string
@@ -38,27 +50,69 @@ export interface TokenRiskReport {
   auditedAt: string
 }
 
+export interface EnrichedHolding {
+  mint: string
+  symbol: string
+  balance: number
+  adjustedBalance: number
+  nominalValueUsd: number | null
+  realizableExitUsd: number | null
+  haircutPct: number | null
+  exitQuoteSource: string
+  sharePct: number | null
+  isStablecoin: boolean
+  xStocksMultiplier: number | null
+  permanentDelegate: string | null
+  freezeAuthority: string | null
+  transferFeeBps: number | null
+}
+
 export interface TreasuryAuditReport {
   wallet: string
+  squads: ResolvedSquadsInfo
   mode: 'analyst_live' | 'demo_fallback'
-  overallVerdict: 'HEALTHY' | 'CONCENTRATED' | 'CRITICAL'
+  overallVerdict: 'HEALTHY' | 'CONCENTRATED' | 'CRITICAL' | 'REBALANCE_REQUIRED'
   totalUsd: GroundedMetric<number>
+  realizableExitNavUsd: GroundedMetric<number>
+  liquidityHaircutBps: GroundedMetric<number>
   stablecoinRatioPct: GroundedMetric<number>
   topHoldingConcentrationPct: GroundedMetric<number>
   holdingsCount: number
   realizedPnlUsd: GroundedMetric<number>
   unrealizedPnlUsd: GroundedMetric<number>
-  holdings: Array<{
+  burnRate30dUsd: GroundedMetric<number>
+  dailyBurnUsd: GroundedMetric<number>
+  runwayDays: GroundedMetric<number>
+  splTransfers30d: {
+    windowDays: number
+    inCount: number
+    outCount: number
+    uniqueTxCount: number
+    nativeSolSignaturesSampled: number
+    note: string
+  }
+  xStocksPositions: Array<{
     mint: string
     symbol: string
-    balance: number
-    valueUsd: number | null
-    sharePct: number | null
-    isStablecoin: boolean
+    rawBalance: number
+    scaledUiMultiplier: number
+    adjustedBalance: number
   }>
+  rebalancePlan: {
+    required: boolean
+    targetStablecoinPct: number
+    usdcDeficitUsd: number
+    primaryTrimMint: string | null
+    primaryTrimSymbol: string | null
+    recommendedTrimUsd: number
+  }
+  holdings: EnrichedHolding[]
   riskyPositions: string[]
   recommendations: string[]
   memoDigest: string
+  memoCompactPipe: string
+  memoByteLength: number
+  evidenceSha256: string
   endpointsUsed: string[]
   attribution: {
     text: string
@@ -80,6 +134,8 @@ const STABLECOIN_MINTS = new Set([
 ])
 
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+const WSOL_MINT = 'So11111111111111111111111111111111111111112'
+const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 
 function asNum(v: unknown): number | null {
   if (v === null || v === undefined || v === '') return null
@@ -100,10 +156,15 @@ export function isSolanaPubkey(addr: string): boolean {
   return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr.trim())
 }
 
-async function fetchJson(url: string, headers: Record<string, string> = {}): Promise<any | null> {
+async function fetchJson(url: string, init?: RequestInit): Promise<any | null> {
   try {
     const res = await fetch(url, {
-      headers: { Accept: 'application/json', 'User-Agent': 'LedgerGuard-MCP/1.0', ...headers },
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'LedgerGuard-MCP/2.0',
+        ...(init?.headers || {}),
+      },
     })
     if (!res.ok) return null
     return await res.json()
@@ -119,7 +180,7 @@ async function cgGet(
 ): Promise<{ data: any | null; source: string; livePro: boolean }> {
   if (proKey) {
     const data = await fetchJson(`https://pro-api.coingecko.com/api/v3${proPath}`, {
-      'x-cg-pro-api-key': proKey,
+      headers: { 'x-cg-pro-api-key': proKey },
     })
     if (data !== null) {
       return { data, source: `pro-api.coingecko.com/api/v3${proPath.split('?')[0]}`, livePro: true }
@@ -135,40 +196,68 @@ async function cgGet(
 }
 
 /**
- * Queries Solana RPC directly for ground-truth SPL & Token-2022 extensions:
- * Mint/Freeze authorities, permanentDelegate, and xStocks ScaledUiAmountConfig multiplier.
+ * Queries Solana RPC directly (with publicnode fallback) for ground-truth SPL & Token-2022 extensions:
+ * Mint/Freeze authorities, permanentDelegate, transferFeeConfig, and xStocks ScaledUiAmountConfig multiplier.
  */
 export async function fetchSplAuthorities(
   mint: string,
-  rpcUrl = 'https://api.mainnet-beta.solana.com',
+  rpcUrl = 'https://solana-rpc.publicnode.com',
 ): Promise<{
   mintAuthority: string | null
   freezeAuthority: string | null
   decimals: number | null
+  isToken2022: boolean
   permanentDelegate: string | null
+  transferFeeBps: number | null
   scaledUiAmountMultiplier: number | null
   ok: boolean
 }> {
-  try {
-    const conn = new Connection(rpcUrl, 'confirmed')
-    const parsed = await conn.getParsedAccountInfo(new PublicKey(mint))
-    const info = (parsed.value?.data as { parsed?: { info?: Record<string, unknown> } })?.parsed?.info
-    if (!info) {
-      return {
-        mintAuthority: null,
-        freezeAuthority: null,
-        decimals: null,
-        permanentDelegate: null,
-        scaledUiAmountMultiplier: null,
-        ok: false,
-      }
+  if (!isSolanaPubkey(mint) || mint === '11111111111111111111111111111111') {
+    return {
+      mintAuthority: null,
+      freezeAuthority: null,
+      decimals: mint === '11111111111111111111111111111111' ? 9 : null,
+      isToken2022: false,
+      permanentDelegate: null,
+      transferFeeBps: null,
+      scaledUiAmountMultiplier: null,
+      ok: false,
     }
-    const exts = Array.isArray(info.extensions) ? (info.extensions as Array<{ extension?: string; state?: Record<string, unknown> }>) : []
+  }
+  const candidates = Array.from(
+    new Set([rpcUrl, 'https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'].filter(Boolean)),
+  )
+  for (const endpoint of candidates) {
+    const res = await fetchJson(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getAccountInfo',
+        params: [mint, { encoding: 'jsonParsed' }],
+      }),
+    })
+    const val = res?.result?.value
+    const info = val?.data?.parsed?.info
+    if (!info) continue
+    const isToken2022 = String(val?.owner || '') === TOKEN_2022_PROGRAM
+    const exts: Array<{ extension?: string; state?: Record<string, any> }> = Array.isArray(info.extensions)
+      ? info.extensions
+      : []
     let permanentDelegate: string | null = null
+    let transferFeeBps: number | null = null
     let scaledUiAmountMultiplier: number | null = null
     for (const ext of exts) {
       if (ext?.extension === 'permanentDelegate' && typeof ext.state?.delegate === 'string') {
         permanentDelegate = ext.state.delegate
+      }
+      if (ext?.extension === 'transferFeeConfig') {
+        const bps = asNum(
+          ext.state?.newerTransferFee?.transferFeeBasisPoints ??
+            ext.state?.olderTransferFee?.transferFeeBasisPoints,
+        )
+        if (bps !== null) transferFeeBps = bps
       }
       if (ext?.extension === 'scaledUiAmountConfig') {
         const mult = asNum(ext.state?.newMultiplier ?? ext.state?.multiplier)
@@ -179,25 +268,59 @@ export async function fetchSplAuthorities(
       mintAuthority: typeof info.mintAuthority === 'string' ? info.mintAuthority : null,
       freezeAuthority: typeof info.freezeAuthority === 'string' ? info.freezeAuthority : null,
       decimals: asNum(info.decimals),
+      isToken2022,
       permanentDelegate,
+      transferFeeBps,
       scaledUiAmountMultiplier,
       ok: true,
     }
-  } catch {
-    return {
-      mintAuthority: null,
-      freezeAuthority: null,
-      decimals: null,
-      permanentDelegate: null,
-      scaledUiAmountMultiplier: null,
-      ok: false,
-    }
+  }
+  return {
+    mintAuthority: null,
+    freezeAuthority: null,
+    decimals: null,
+    isToken2022: false,
+    permanentDelegate: null,
+    transferFeeBps: null,
+    scaledUiAmountMultiplier: null,
+    ok: false,
   }
 }
 
 /**
+ * Live Jupiter Swap V2 quote (`https://api.jup.ag/swap/v2/order`) for accurate CLMM/DLMM/xStocks exit pricing.
+ * Strictly uses Jupiter Swap V2 (zero legacy v6 or v1 lite hosts).
+ */
+export async function quoteJupiterSwapV2ToUsdc(params: {
+  inputMint: string
+  rawUnits: bigint
+  jupiterApiKey?: string
+}): Promise<{ outUsdc: number; priceImpactPct: number | null; source: string } | null> {
+  if (params.rawUnits <= 0n) return null
+  const mint = params.inputMint === '11111111111111111111111111111111' ? WSOL_MINT : params.inputMint
+  if (STABLECOIN_MINTS.has(mint)) return null
+
+  const headers: Record<string, string> = {}
+  if (params.jupiterApiKey) {
+    headers['x-api-key'] = params.jupiterApiKey
+  }
+
+  const url = `https://api.jup.ag/swap/v2/order?inputMint=${encodeURIComponent(mint)}&outputMint=${USDC_MINT}&amount=${params.rawUnits.toString()}`
+  const jup = await fetchJson(url, { headers })
+  if (jup && jup.outAmount) {
+    const outUsdc = Math.round((Number(jup.outAmount) / 1e6) * 100) / 100
+    const pi = asNum(jup.priceImpactPct)
+    // Jupiter Swap V2 priceImpactPct is returned as a decimal fraction (e.g. -0.00093 = 0.09%) or percent; normalize cleanly
+    const impactPct =
+      pi !== null ? Math.round(Math.abs(pi <= 1 && pi >= -1 ? pi * 100 : pi) * 100) / 100 : null
+    return { outUsdc, priceImpactPct: impactPct, source: 'api.jup.ag/swap/v2/order' }
+  }
+  return null
+}
+
+/**
  * Deterministic multi-size exit depth simulation ($10K, $50K, $250K):
- * Queries Jupiter Quote API first; falls back cleanly to AMM reserve depth math grounded in CoinGecko reserve_in_usd.
+ * Queries live Jupiter Swap V2 (`/swap/v2/order`) first; falls back cleanly to CoinGecko reserve bound.
  */
 export async function simulateExitDepth(params: {
   mint: string
@@ -205,6 +328,7 @@ export async function simulateExitDepth(params: {
   decimals: number | null
   liquidityUsd: number | null
   sizesUsd?: number[]
+  jupiterApiKey?: string
 }): Promise<ExitDepthScenario[]> {
   const sizes = params.sizesUsd || [10_000, 50_000, 250_000]
   if (STABLECOIN_MINTS.has(params.mint)) {
@@ -223,25 +347,28 @@ export async function simulateExitDepth(params: {
     let outUsdc: number | null = null
     let source = 'unavailable'
 
-    // Try live Jupiter lite quote endpoint when price + decimals known
     if (params.priceUsd && params.priceUsd > 0 && params.decimals !== null) {
-      const tokenUnits = Math.max(1, Math.round((orderUsd / params.priceUsd) * 10 ** params.decimals))
-      const jup = await fetchJson(
-        `https://lite-api.jup.ag/swap/v1/quote?inputMint=${params.mint}&outputMint=${USDC_MINT}&amount=${tokenUnits}&slippageBps=100`,
-      )
-      if (jup && jup.outAmount) {
-        outUsdc = Math.round((Number(jup.outAmount) / 1e6) * 100) / 100
-        const pi = asNum(jup.priceImpactPct)
-        impactPct = pi !== null ? Math.round(Math.abs(pi) * 10000) / 100 : null
-        source = 'lite-api.jup.ag/swap/v1/quote'
+      const units = BigInt(Math.max(1, Math.round((orderUsd / params.priceUsd) * 10 ** params.decimals)))
+      const q = await quoteJupiterSwapV2ToUsdc({
+        inputMint: params.mint,
+        rawUnits: units,
+        jupiterApiKey: params.jupiterApiKey,
+      })
+      if (q) {
+        outUsdc = q.outUsdc
+        // Effective haircut relative to nominal order size if priceImpactPct wasn't supplied
+        impactPct =
+          q.priceImpactPct !== null
+            ? q.priceImpactPct
+            : Math.round(Math.max(0, ((orderUsd - q.outUsdc) / orderUsd) * 100) * 100) / 100
+        source = q.source
       }
     }
 
-    // Fallback to conservative constant-product reserve bound from CoinGecko pool reserve_in_usd
     if (impactPct === null && params.liquidityUsd && params.liquidityUsd > 0) {
       impactPct = Math.round(Math.min(99.9, (orderUsd / (2 * params.liquidityUsd)) * 100) * 100) / 100
       outUsdc = Math.round(orderUsd * (1 - impactPct / 100) * 100) / 100
-      source = 'coingecko_pool_reserve_amm_bound'
+      source = 'coingecko_pool_reserve_depth_bound'
     }
 
     const verdict: ExitDepthScenario['verdict'] =
@@ -260,73 +387,236 @@ export async function simulateExitDepth(params: {
 
 export function scoreTreasuryDeterministically(params: {
   wallet: string
-  holdings: Array<{ mint: string; symbol: string; balance: number; valueUsd: number | null }>
+  squads?: ResolvedSquadsInfo
+  holdings: Array<{
+    mint: string
+    symbol: string
+    balance: number
+    adjustedBalance?: number
+    valueUsd: number | null
+    realizableExitUsd?: number | null
+    exitQuoteSource?: string
+    xStocksMultiplier?: number | null
+    permanentDelegate?: string | null
+    freezeAuthority?: string | null
+    transferFeeBps?: number | null
+  }>
   realizedPnlUsd: number | null
   unrealizedPnlUsd: number | null
+  burnRate30dUsd?: number | null
+  splTransfers30d?: TreasuryAuditReport['splTransfers30d']
   mode: 'analyst_live' | 'demo_fallback'
   endpointsUsed: string[]
   nowIso?: string
 }): TreasuryAuditReport {
   const now = params.nowIso || new Date().toISOString()
-  const totalUsd = Math.round(params.holdings.reduce((s, h) => s + (h.valueUsd ?? 0), 0) * 100) / 100
+  const squads: ResolvedSquadsInfo = params.squads || {
+    isSquadsMultisig: false,
+    inputAddress: params.wallet,
+    multisigPda: null,
+    vaultPda: params.wallet,
+    vaultIndex: 0,
+    threshold: null,
+    membersCount: null,
+    transactionIndex: null,
+    staleTransactionIndex: null,
+  }
 
+  const nominalTotal = Math.round(params.holdings.reduce((s, h) => s + (h.valueUsd ?? 0), 0) * 100) / 100
+  let realizableTotal = 0
   let stableUsd = 0
   let maxShare = 0
   const riskyPositions: string[] = []
-  const enriched = params.holdings
+  const memoFlags: string[] = []
+  const xStocksPositions: TreasuryAuditReport['xStocksPositions'] = []
+  let freezeActiveCount = 0
+
+  const enriched: EnrichedHolding[] = params.holdings
     .map((h) => {
-      const isStablecoin = STABLECOIN_MINTS.has(h.mint) || ['USDC', 'USDT', 'PYUSD', 'USDS'].includes(h.symbol.toUpperCase())
-      const sharePct = totalUsd > 0 && h.valueUsd !== null ? Math.round((h.valueUsd / totalUsd) * 10000) / 100 : null
-      if (isStablecoin && h.valueUsd) stableUsd += h.valueUsd
+      const isStablecoin =
+        STABLECOIN_MINTS.has(h.mint) || ['USDC', 'USDT', 'PYUSD', 'USDS'].includes(h.symbol.toUpperCase())
+      const nom = h.valueUsd
+      const exitUsd =
+        h.realizableExitUsd !== undefined && h.realizableExitUsd !== null
+          ? h.realizableExitUsd
+          : nom !== null
+            ? nom
+            : null
+      if (exitUsd !== null) realizableTotal += exitUsd
+      const sharePct = nominalTotal > 0 && nom !== null ? Math.round((nom / nominalTotal) * 10000) / 100 : null
+      const haircutPct =
+        nom !== null && nom > 0 && exitUsd !== null
+          ? Math.round(Math.max(0, ((nom - exitUsd) / nom) * 100) * 100) / 100
+          : null
+
+      if (isStablecoin && nom) stableUsd += nom
       if (sharePct !== null && sharePct > maxShare) maxShare = sharePct
-      if (!isStablecoin && sharePct !== null && sharePct > 45) {
-        riskyPositions.push(`${h.symbol} accounts for ${sharePct.toFixed(1)}% of total treasury (volatile single-asset concentration)`)
+      if (!isStablecoin && sharePct !== null && sharePct > 40) {
+        riskyPositions.push(
+          `${h.symbol} accounts for ${sharePct.toFixed(1)}% of vault NAV (single-asset concentration >40%)`,
+        )
       }
-      return { ...h, sharePct, isStablecoin }
+      if (!isStablecoin && h.freezeAuthority) {
+        freezeActiveCount++
+        riskyPositions.push(`${h.symbol} has ACTIVE freeze authority (${h.freezeAuthority.slice(0, 8)}..)`)
+      }
+      if (!isStablecoin && h.permanentDelegate) {
+        riskyPositions.push(`${h.symbol} has Token-2022 permanentDelegate (${h.permanentDelegate.slice(0, 8)}..)`)
+      }
+      if (h.xStocksMultiplier !== null && h.xStocksMultiplier !== undefined) {
+        const adj = h.adjustedBalance ?? h.balance * h.xStocksMultiplier
+        xStocksPositions.push({
+          mint: h.mint,
+          symbol: h.symbol,
+          rawBalance: h.balance,
+          scaledUiMultiplier: h.xStocksMultiplier,
+          adjustedBalance: adj,
+        })
+      }
+
+      return {
+        mint: h.mint,
+        symbol: h.symbol,
+        balance: h.balance,
+        adjustedBalance: h.adjustedBalance ?? h.balance,
+        nominalValueUsd: nom,
+        realizableExitUsd: exitUsd !== null ? Math.round(exitUsd * 100) / 100 : null,
+        haircutPct,
+        exitQuoteSource: h.exitQuoteSource || (isStablecoin ? 'stablecoin_par' : 'coingecko_spot'),
+        sharePct,
+        isStablecoin,
+        xStocksMultiplier: h.xStocksMultiplier ?? null,
+        permanentDelegate: h.permanentDelegate ?? null,
+        freezeAuthority: h.freezeAuthority ?? null,
+        transferFeeBps: h.transferFeeBps ?? null,
+      }
     })
-    .sort((a, b) => (b.valueUsd ?? 0) - (a.valueUsd ?? 0))
+    .sort((a, b) => (b.nominalValueUsd ?? 0) - (a.nominalValueUsd ?? 0))
 
-  const stableRatio = totalUsd > 0 ? Math.round((stableUsd / totalUsd) * 10000) / 100 : null
+  realizableTotal = Math.round(realizableTotal * 100) / 100
+  const haircutBps =
+    nominalTotal > 0 ? Math.max(0, Math.round(((nominalTotal - realizableTotal) / nominalTotal) * 10000)) : 0
+  const stableRatio = nominalTotal > 0 ? Math.round((stableUsd / nominalTotal) * 10000) / 100 : null
+
+  // Runway calculation from 30-day trailing burn rate
+  const burn30 = params.burnRate30dUsd ?? null
+  const dailyBurn = burn30 !== null && burn30 > 0 ? Math.round((burn30 / 30) * 100) / 100 : null
+  const runwayDays = dailyBurn !== null && dailyBurn > 0 ? Math.round((stableUsd / dailyBurn) * 10) / 10 : null
+
   const recommendations: string[] = []
-
   if (stableRatio !== null && stableRatio < 25) {
     recommendations.push(
-      `Treasury runway alert: only ${stableRatio.toFixed(1)}% in USD stablecoins. Rebalance volatile SPL exposure to >=30% USDC for operating runway.`,
+      `Treasury runway alert: only ${stableRatio.toFixed(1)}% in USD stablecoins ($${Math.round(stableUsd).toLocaleString()}). Propose Squads v4 rebalance into >=30% USDC.`,
     )
+    memoFlags.push(`STABLE<25%`)
   }
-  if (maxShare > 65 && riskyPositions.length > 0) {
-    recommendations.push('Cap single non-stablecoin asset below 40% via staged Jupiter/Squads TWAP swaps.')
+  if (maxShare > 40 && enriched[0] && !enriched[0].isStablecoin) {
+    recommendations.push(
+      `Cap ${enriched[0].symbol} below 40% via staged Squads v4 + Jupiter Swap V2 rebalance proposal.`,
+    )
+    memoFlags.push(`CONC>40%`)
+  }
+  if (freezeActiveCount > 0) memoFlags.push(`FREEZE_AUTH:${freezeActiveCount}`)
+  if (xStocksPositions.length > 0) memoFlags.push(`XSTOCK_DRIP:${xStocksPositions.length}`)
+  if (runwayDays !== null && runwayDays < 90) {
+    recommendations.push(`Stablecoin runway is ${runwayDays} days at current $${dailyBurn}/day 30d burn rate.`)
+    memoFlags.push(`RUNWAY<90D`)
   }
   if (recommendations.length === 0) {
-    recommendations.push('Treasury reserve balance and diversification sit within conservative operating guardrails.')
+    recommendations.push('Vault reserves, liquidity haircut, and diversification sit within institutional guardrails.')
   }
 
   let overallVerdict: TreasuryAuditReport['overallVerdict'] = 'HEALTHY'
-  if ((stableRatio !== null && stableRatio < 15) || riskyPositions.some((r) => r.includes('concentration')) && maxShare > 75) {
-    overallVerdict = 'CRITICAL'
-  } else if ((stableRatio !== null && stableRatio < 30) || riskyPositions.length > 0) {
+  if ((stableRatio !== null && stableRatio < 15) || (maxShare > 75 && enriched[0] && !enriched[0].isStablecoin)) {
+    overallVerdict = squads.isSquadsMultisig ? 'REBALANCE_REQUIRED' : 'CRITICAL'
+  } else if ((stableRatio !== null && stableRatio < 30) || riskyPositions.length > 0 || haircutBps > 500) {
     overallVerdict = 'CONCENTRATED'
   }
 
-  const walletShort = `${params.wallet.slice(0, 6)}..${params.wallet.slice(-4)}`
-  const memoDigest = `LEDGERGUARD|TREASURY|${walletShort}|${overallVerdict}|USD:${Math.round(totalUsd)}|STABLE:${stableRatio ?? 'na'}%|CG`
+  // Rebalance action plan targeting >=30% USDC reserve
+  const targetStablePct = 30
+  const usdcDeficitUsd =
+    stableRatio !== null && stableRatio < targetStablePct
+      ? Math.max(0, Math.round((nominalTotal * (targetStablePct / 100) - stableUsd) * 100) / 100)
+      : 0
+  const topVolatile = enriched.find((h) => !h.isStablecoin && (h.nominalValueUsd ?? 0) > 0) || null
+  const rebalancePlan: TreasuryAuditReport['rebalancePlan'] = {
+    required: usdcDeficitUsd > 0 || overallVerdict === 'CRITICAL' || overallVerdict === 'REBALANCE_REQUIRED',
+    targetStablecoinPct: targetStablePct,
+    usdcDeficitUsd,
+    primaryTrimMint: topVolatile?.mint ?? null,
+    primaryTrimSymbol: topVolatile?.symbol ?? null,
+    recommendedTrimUsd: topVolatile
+      ? Math.min(usdcDeficitUsd || Math.round((topVolatile.nominalValueUsd ?? 0) * 0.25), topVolatile.nominalValueUsd ?? 0)
+      : 0,
+  }
 
-  const primarySrc = params.endpointsUsed[0] || 'pro-api.coingecko.com/api/v3/onchain/wallets'
+  const nextSqdsTx = squads.transactionIndex ? String(Number(squads.transactionIndex) + 1) : '0'
+  const evidenceBasis = JSON.stringify({
+    vault: squads.vaultPda,
+    multisig: squads.multisigPda,
+    nominalTotal,
+    realizableTotal,
+    haircutBps,
+    stableRatio,
+    maxShare,
+    burn30,
+    runwayDays,
+    holdingsCount: enriched.length,
+    now,
+  })
+  const canonicalMemo = buildCanonicalMemoV2({
+    vault: squads.vaultPda,
+    verdict: overallVerdict,
+    navUsd: nominalTotal,
+    exitNavUsd: realizableTotal,
+    haircutBps,
+    maxConcPct: nominalTotal > 0 ? maxShare : null,
+    flags: memoFlags,
+    squadsTxIndex: nextSqdsTx,
+    evidenceJson: evidenceBasis,
+    tsSec: Math.floor(Date.parse(now) / 1000),
+  })
+
+  const primarySrc =
+    params.endpointsUsed.find((e) => e.includes('coingecko') || e.includes('geckoterminal')) ||
+    params.endpointsUsed[0] ||
+    'pro-api.coingecko.com/api/v3/onchain/wallets/balances'
+  const xferSrc = 'pro-api.coingecko.com/api/v3/onchain/networks/solana/wallets/transfers'
 
   return {
-    wallet: params.wallet,
+    wallet: squads.vaultPda,
+    squads,
     mode: params.mode,
     overallVerdict,
-    totalUsd: grounded(totalUsd, primarySrc, now),
+    totalUsd: grounded(nominalTotal, primarySrc, now),
+    realizableExitNavUsd: grounded(realizableTotal, 'api.jup.ag/swap/v2/order+coingecko', now),
+    liquidityHaircutBps: grounded(haircutBps, 'api.jup.ag/swap/v2/order+coingecko', now),
     stablecoinRatioPct: grounded(stableRatio, primarySrc, now),
-    topHoldingConcentrationPct: grounded(totalUsd > 0 ? maxShare : null, primarySrc, now),
+    topHoldingConcentrationPct: grounded(nominalTotal > 0 ? maxShare : null, primarySrc, now),
     holdingsCount: enriched.length,
     realizedPnlUsd: grounded(params.realizedPnlUsd, 'pro-api.coingecko.com/api/v3/onchain/wallets/pnl', now),
     unrealizedPnlUsd: grounded(params.unrealizedPnlUsd, 'pro-api.coingecko.com/api/v3/onchain/wallets/pnl', now),
+    burnRate30dUsd: grounded(burn30, xferSrc, now),
+    dailyBurnUsd: grounded(dailyBurn, xferSrc, now),
+    runwayDays: grounded(runwayDays, xferSrc, now),
+    splTransfers30d: params.splTransfers30d || {
+      windowDays: 30,
+      inCount: 0,
+      outCount: 0,
+      uniqueTxCount: 0,
+      nativeSolSignaturesSampled: 0,
+      note: 'SPL token transfers via CoinGecko Dec 1 /transfers (paired 30d window); native SOL tx activity sampled via Solana RPC.',
+    },
+    xStocksPositions,
+    rebalancePlan,
     holdings: enriched.slice(0, 20),
     riskyPositions,
     recommendations,
-    memoDigest,
+    memoDigest: canonicalMemo.json,
+    memoCompactPipe: canonicalMemo.compactPipe,
+    memoByteLength: canonicalMemo.byteLength,
+    evidenceSha256: canonicalMemo.evSha256,
     endpointsUsed: params.endpointsUsed,
     attribution: ATTRIBUTION,
     auditedAt: now,
@@ -337,33 +627,68 @@ export async function auditSolanaToken(params: {
   mint: string
   proKey?: string
   rpcUrl?: string
+  jupiterApiKey?: string
 }): Promise<TokenRiskReport> {
   const now = new Date().toISOString()
   const key = (params.proKey || '').trim()
   const gt = 'https://api.geckoterminal.com/api/v2'
+  const rpcUrl = params.rpcUrl || 'https://solana-rpc.publicnode.com'
 
-  const [tokRes, infoRes, holdersRes, rpcAuth] = await Promise.all([
+  const [tokRes, infoRes, poolsRes, holdersRes, rpcAuth] = await Promise.all([
     cgGet(key, `/onchain/networks/solana/tokens/${params.mint}`, `${gt}/networks/solana/tokens/${params.mint}`),
     cgGet(key, `/onchain/networks/solana/tokens/${params.mint}/info`, `${gt}/networks/solana/tokens/${params.mint}/info`),
-    cgGet(key, `/onchain/networks/solana/tokens/${params.mint}/top_holders`),
-    fetchSplAuthorities(params.mint, params.rpcUrl),
+    cgGet(
+      key,
+      `/onchain/networks/solana/tokens/${params.mint}/pools?page=1`,
+      `${gt}/networks/solana/tokens/${params.mint}/pools?page=1`,
+    ),
+    cgGet(key, `/onchain/networks/solana/tokens/${params.mint}/top_holders?holders=40`),
+    fetchSplAuthorities(params.mint, rpcUrl),
   ])
 
   const tokAttr = tokRes.data?.data?.attributes || {}
   const infoAttr = infoRes.data?.data?.attributes || {}
+  const poolsList: any[] = Array.isArray(poolsRes.data?.data) ? poolsRes.data.data : []
 
   const priceUsd = asNum(tokAttr.price_usd)
   const liquidityUsd = asNum(tokAttr.total_reserve_in_usd)
   const fdvUsd = asNum(tokAttr.fdv_usd)
   const volume24hUsd = asNum(tokAttr?.volume_usd?.h24)
   const gtScore = asNum(infoAttr.gt_score)
+  const symbol = String(tokAttr.symbol || infoAttr.symbol || 'UNKNOWN').toUpperCase()
+  const name = String(tokAttr.name || infoAttr.name || 'Unknown Solana Token')
 
-  let top10: number | null = asNum(infoAttr?.holders?.distribution_percentage?.top_10)
-  if (top10 === null && Array.isArray(holdersRes.data?.data?.attributes?.holders)) {
-    const sum = holdersRes.data.data.attributes.holders
-      .slice(0, 10)
-      .reduce((acc: number, h: any) => acc + (asNum(h?.percentage) ?? 0), 0)
+  // Cross-filter DEX pool reserve addresses out of /top_holders so LP vaults aren't flagged as whales
+  const poolAddresses = new Set<string>()
+  for (const p of poolsList) {
+    if (typeof p?.attributes?.address === 'string') poolAddresses.add(p.attributes.address)
+  }
+
+  let top10: number | null = null
+  let poolVaultsExcludedCount = 0
+  const rawHolders: any[] = Array.isArray(holdersRes.data?.data?.attributes?.holders)
+    ? holdersRes.data.data.attributes.holders
+    : []
+  if (rawHolders.length > 0) {
+    const nonLp = []
+    for (const h of rawHolders) {
+      const addr = String(h?.address || '')
+      const lbl = String(h?.label || '').toLowerCase()
+      const isPoolVault =
+        poolAddresses.has(addr) ||
+        /raydium|orca|meteora|whirlpool|pump\.fun|liquidity|pool|vault|authority|amm/i.test(lbl)
+      if (isPoolVault) {
+        poolVaultsExcludedCount++
+        continue
+      }
+      nonLp.push(h)
+      if (nonLp.length === 10) break
+    }
+    const sum = nonLp.reduce((acc: number, h: any) => acc + (asNum(h?.percentage) ?? 0), 0)
     if (sum > 0) top10 = Math.round(sum * 100) / 100
+  }
+  if (top10 === null) {
+    top10 = asNum(infoAttr?.holders?.distribution_percentage?.top_10)
   }
 
   const exitDepth = await simulateExitDepth({
@@ -371,41 +696,76 @@ export async function auditSolanaToken(params: {
     priceUsd,
     decimals: rpcAuth.decimals ?? asNum(tokAttr.decimals),
     liquidityUsd,
+    jupiterApiKey: params.jupiterApiKey,
   })
 
   const flags: string[] = []
   let riskScore = 10
   const isStable = STABLECOIN_MINTS.has(params.mint)
+  const isRegulatedXStock = rpcAuth.scaledUiAmountMultiplier !== null
 
-  if (!isStable && rpcAuth.ok && rpcAuth.mintAuthority) {
-    flags.push(`Mint authority STILL ACTIVE: ${rpcAuth.mintAuthority}`)
+  if (isRegulatedXStock) {
+    flags.push(`Regulated Token-2022 xStock RWA detected (ScaledUiAmountConfig multiplier: ${rpcAuth.scaledUiAmountMultiplier}x)`)
+  }
+  if (!isStable && !isRegulatedXStock && rpcAuth.ok && rpcAuth.mintAuthority) {
+    flags.push(`Mint authority ACTIVE: ${rpcAuth.mintAuthority}`)
     riskScore += 35
   }
-  if (!isStable && rpcAuth.ok && rpcAuth.freezeAuthority) {
-    flags.push(`Freeze authority STILL ACTIVE: ${rpcAuth.freezeAuthority}`)
+  if (!isStable && !isRegulatedXStock && rpcAuth.ok && rpcAuth.freezeAuthority) {
+    flags.push(`Freeze authority ACTIVE: ${rpcAuth.freezeAuthority}`)
     riskScore += 25
+  }
+  if (!isStable && !isRegulatedXStock && rpcAuth.ok && rpcAuth.permanentDelegate) {
+    flags.push(`Token-2022 permanentDelegate ACTIVE: ${rpcAuth.permanentDelegate}`)
+    riskScore += 35
+  }
+  if (!isStable && rpcAuth.transferFeeBps !== null && rpcAuth.transferFeeBps > 500) {
+    flags.push(`High Token-2022 transfer tax: ${(rpcAuth.transferFeeBps / 100).toFixed(2)}%`)
+    riskScore += 30
   }
   if (!isStable && liquidityUsd !== null && liquidityUsd < 50_000) {
     flags.push(`Thin DEX liquidity: $${Math.round(liquidityUsd).toLocaleString()}`)
     riskScore += 30
   }
   if (!isStable && top10 !== null && top10 > 50) {
-    flags.push(`High whale concentration: top 10 hold ${top10.toFixed(1)}%`)
+    flags.push(`High non-LP whale concentration: top 10 hold ${top10.toFixed(1)}%`)
     riskScore += 25
   }
   const trap50k = exitDepth.find((d) => d.orderUsd === 50_000 && d.verdict === 'ILLIQUID_TRAP')
   if (trap50k) {
-    flags.push(`$50K exit causes ${trap50k.priceImpactPct}% slippage — illiquid for treasury sizing`)
+    flags.push(`$50K exit triggers ${trap50k.priceImpactPct}% slippage — illiquid for treasury sizing`)
     riskScore += 20
+  }
+  if (priceUsd === null && liquidityUsd === null) {
+    flags.push('Upstream CoinGecko market & liquidity data unavailable — refusing to issue PASS verdict')
+    riskScore = 50
   }
 
   riskScore = Math.min(100, riskScore)
-  const verdict: TokenRiskReport['verdict'] = riskScore >= 60 ? 'FAIL' : riskScore >= 30 ? 'WARN' : 'PASS'
+  const verdict: TokenRiskReport['verdict'] =
+    priceUsd === null && liquidityUsd === null
+      ? 'UNVERIFIED'
+      : riskScore >= 60
+        ? 'FAIL'
+        : riskScore >= 30
+          ? 'WARN'
+          : 'PASS'
+
+  const memoDigest = `LG1|TOK:${symbol}|V:${verdict}|R:${riskScore}|LIQ:${Math.round(liquidityUsd ?? 0)}|LPX:${poolVaultsExcludedCount}|CG`
+  const endpointsUsed = [
+    tokRes.data ? tokRes.source : null,
+    infoRes.data ? infoRes.source : null,
+    poolsRes.data ? poolsRes.source : null,
+    holdersRes.data ? holdersRes.source : null,
+    rpcAuth.ok ? 'solana-rpc:getAccountInfo(jsonParsed)' : null,
+    exitDepth[0]?.source || null,
+  ].filter(Boolean) as string[]
 
   return {
     mint: params.mint,
-    symbol: String(tokAttr.symbol || infoAttr.symbol || 'UNKNOWN').toUpperCase(),
-    name: String(tokAttr.name || infoAttr.name || 'Unknown Solana Token'),
+    symbol,
+    name,
+    mode: tokRes.livePro || infoRes.livePro ? 'analyst_live' : 'demo_fallback',
     verdict,
     riskScore,
     priceUsd: grounded(priceUsd, tokRes.source, now),
@@ -413,11 +773,21 @@ export async function auditSolanaToken(params: {
     fdvUsd: grounded(fdvUsd, tokRes.source, now),
     volume24hUsd: grounded(volume24hUsd, tokRes.source, now),
     top10HolderPct: grounded(top10, holdersRes.data ? holdersRes.source : infoRes.source, now),
+    poolVaultsExcludedCount,
     gtScore: grounded(gtScore, infoRes.source, now),
-    mintAuthority: grounded(rpcAuth.ok ? rpcAuth.mintAuthority : null, 'solana-rpc:getParsedAccountInfo', now),
-    freezeAuthority: grounded(rpcAuth.ok ? rpcAuth.freezeAuthority : null, 'solana-rpc:getParsedAccountInfo', now),
+    mintAuthority: grounded(rpcAuth.ok ? rpcAuth.mintAuthority : null, 'solana-rpc:getAccountInfo', now),
+    freezeAuthority: grounded(rpcAuth.ok ? rpcAuth.freezeAuthority : null, 'solana-rpc:getAccountInfo', now),
+    permanentDelegate: grounded(rpcAuth.ok ? rpcAuth.permanentDelegate : null, 'solana-rpc:token2022', now),
+    transferFeeBps: grounded(rpcAuth.ok ? rpcAuth.transferFeeBps : null, 'solana-rpc:token2022', now),
+    xStocksScaledUiMultiplier: grounded(
+      rpcAuth.ok ? rpcAuth.scaledUiAmountMultiplier : null,
+      'solana-rpc:scaledUiAmountConfig',
+      now,
+    ),
     exitDepth,
     flags,
+    memoDigest,
+    endpointsUsed,
     attribution: ATTRIBUTION,
     auditedAt: now,
   }
@@ -427,15 +797,50 @@ export async function auditSolanaTreasury(params: {
   wallet: string
   proKey?: string
   rpcUrl?: string
+  jupiterApiKey?: string
 }): Promise<TreasuryAuditReport> {
   const key = (params.proKey || '').trim()
-  const [balRes, pnlRes] = await Promise.all([
-    cgGet(key, `/onchain/wallets/${params.wallet}/balances?networks=solana`),
-    cgGet(key, `/onchain/wallets/${params.wallet}/pnl?networks=solana`),
+  const rpcUrl = params.rpcUrl || 'https://solana-rpc.publicnode.com'
+
+  // Step 1: Detect Squads v4 Multisig PDA -> derive Vault 0 PDA automatically!
+  const squads = await resolveSquadsMultisigOrVault({ address: params.wallet, vaultIndex: 0, rpcUrl })
+  const targetVault = squads.vaultPda
+
+  // Paired 30-day ISO window for CoinGecko Dec 1 /transfers (both `from` and `to` required; <=30 days)
+  const toIso = new Date().toISOString().slice(0, 16)
+  const fromIso = new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 16)
+
+  const [balRes, pnlRes, xferRes, sigsRes] = await Promise.all([
+    cgGet(key, `/onchain/wallets/${targetVault}/balances?networks=solana&per_page=100`),
+    cgGet(key, `/onchain/wallets/${targetVault}/pnl?networks=solana`),
+    cgGet(
+      key,
+      `/onchain/networks/solana/wallets/${targetVault}/transfers?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&per_page=100`,
+    ),
+    fetchJson(rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getSignaturesForAddress',
+        params: [targetVault, { limit: 20 }],
+      }),
+    }),
   ])
 
   const endpointsUsed: string[] = []
-  let holdings: Array<{ mint: string; symbol: string; balance: number; valueUsd: number | null }> = []
+  if (squads.isSquadsMultisig) endpointsUsed.push('solana-rpc:squads-v4-multisig-pda')
+
+  let rawHoldings: Array<{
+    mint: string
+    symbol: string
+    balance: number
+    decimals: number | null
+    priceUsd: number | null
+    valueUsd: number | null
+    reserveUsd: number | null
+  }> = []
 
   if (balRes.data) {
     endpointsUsed.push(balRes.source)
@@ -445,41 +850,150 @@ export async function auditSolanaTreasury(params: {
       balRes.data?.data?.balances ||
       balRes.data?.balances ||
       (Array.isArray(balRes.data?.data) ? balRes.data.data : [])
-    holdings = rows.map((r: any) => {
+    rawHoldings = rows.map((r: any) => {
       const a = r?.attributes || r || {}
-      const decimals = asNum(a.decimals) ?? 0
+      const decimals = asNum(a.decimals)
       const parsedBal = asNum(a.balance ?? a.amount)
       const rawBal = asNum(a.balance_raw)
+      const rawMint = String(a.token_address || a.contract_address || a.mint_address || a.address || '')
+      const isNativeSol = a.token_type === 'native' || rawMint === '11111111111111111111111111111111' || rawMint === ''
       return {
-        mint: String(a.token_address || a.contract_address || a.mint_address || a.address || ''),
-        symbol: String(a.symbol || a.token_symbol || (a.token_type === 'native' ? 'SOL' : 'SPL')).toUpperCase(),
-        balance: parsedBal !== null ? parsedBal : rawBal !== null && decimals > 0 ? rawBal / 10 ** decimals : 0,
+        mint: isNativeSol ? WSOL_MINT : rawMint,
+        symbol: String(a.symbol || a.token_symbol || (isNativeSol ? 'SOL' : 'SPL')).toUpperCase(),
+        balance: parsedBal !== null ? parsedBal : rawBal !== null && decimals && decimals > 0 ? rawBal / 10 ** decimals : 0,
+        decimals,
+        priceUsd: asNum(a.price_usd),
         valueUsd: asNum(a.value_usd ?? a.usd_value),
+        reserveUsd: asNum(a.total_reserve_in_usd ?? a.reserve_in_usd),
       }
     })
   } else {
-    // Public fallback via Solana RPC SOL balance + GeckoTerminal SOL price so judges without Pro key still get live data
     try {
-      const conn = new Connection(params.rpcUrl || 'https://api.mainnet-beta.solana.com', 'confirmed')
-      const lamports = await conn.getBalance(new PublicKey(params.wallet))
+      const conn = new Connection(rpcUrl, 'confirmed')
+      const lamports = await conn.getBalance(new PublicKey(targetVault))
       const solBal = lamports / 1e9
       const gtSol = await fetchJson(
-        'https://api.geckoterminal.com/api/v2/networks/solana/tokens/So11111111111111111111111111111111111111112',
+        `https://api.geckoterminal.com/api/v2/networks/solana/tokens/${WSOL_MINT}`,
       )
       const solPrice = asNum(gtSol?.data?.attributes?.price_usd)
       endpointsUsed.push('solana-rpc:getBalance', 'api.geckoterminal.com/api/v2/networks/solana/tokens/So111...1112')
-      holdings = [
+      rawHoldings = [
         {
-          mint: 'So11111111111111111111111111111111111111112',
+          mint: WSOL_MINT,
           symbol: 'SOL',
           balance: Math.round(solBal * 10000) / 10000,
+          decimals: 9,
+          priceUsd: solPrice,
           valueUsd: solPrice !== null ? Math.round(solBal * solPrice * 100) / 100 : null,
+          reserveUsd: 500_000_000,
         },
       ]
     } catch {
       // zero fabrication
     }
   }
+
+  // Price map for valuing 30-day SPL transfers
+  const priceByMint = new Map<string, number>()
+  for (const sm of STABLECOIN_MINTS) priceByMint.set(sm, 1.0)
+  for (const h of rawHoldings) {
+    if (h.mint && h.priceUsd && h.priceUsd > 0) priceByMint.set(h.mint, h.priceUsd)
+  }
+
+  // Step 2: Inspect top 5 non-stablecoin positions on Solana RPC (Token-2022 xStocks/freeze/delegate) + Jupiter Swap V2 exit haircut
+  const sortedForEnrichment = [...rawHoldings].sort((a, b) => (b.valueUsd ?? 0) - (a.valueUsd ?? 0))
+  const topVolatileMints = sortedForEnrichment
+    .filter((h) => !STABLECOIN_MINTS.has(h.mint) && (h.valueUsd ?? 0) >= 10)
+    .slice(0, 5)
+
+  const enrichmentMap = new Map<
+    string,
+    {
+      realizableExitUsd: number | null
+      exitQuoteSource: string
+      xStocksMultiplier: number | null
+      permanentDelegate: string | null
+      freezeAuthority: string | null
+      transferFeeBps: number | null
+    }
+  >()
+
+  let jupUsed = false
+  let rpcInspected = false
+
+  await Promise.all(
+    topVolatileMints.map(async (h) => {
+      const rpcInfo = await fetchSplAuthorities(h.mint, rpcUrl)
+      if (rpcInfo.ok) rpcInspected = true
+      const dec = rpcInfo.decimals ?? h.decimals ?? (h.symbol === 'SOL' ? 9 : 6)
+      const mult = rpcInfo.scaledUiAmountMultiplier ?? 1
+      const effectiveBal = h.balance * mult
+      let realizableExitUsd: number | null = h.valueUsd
+      let exitQuoteSource = 'coingecko_spot'
+
+      if (effectiveBal > 0 && dec !== null) {
+        const rawUnits = BigInt(Math.max(1, Math.round(effectiveBal * 10 ** Math.min(dec, 9))))
+        const q = await quoteJupiterSwapV2ToUsdc({
+          inputMint: h.mint,
+          rawUnits,
+          jupiterApiKey: params.jupiterApiKey,
+        })
+        if (q) {
+          jupUsed = true
+          realizableExitUsd = q.outUsdc
+          exitQuoteSource = q.source
+        } else if (h.valueUsd && h.reserveUsd && h.reserveUsd > 0) {
+          const slip = Math.min(0.95, h.valueUsd / (2 * h.reserveUsd))
+          realizableExitUsd = Math.round(h.valueUsd * (1 - slip) * 100) / 100
+          exitQuoteSource = 'coingecko_pool_reserve_depth_bound'
+        }
+      }
+
+      enrichmentMap.set(h.mint, {
+        realizableExitUsd,
+        exitQuoteSource,
+        xStocksMultiplier: rpcInfo.scaledUiAmountMultiplier,
+        permanentDelegate: rpcInfo.permanentDelegate,
+        freezeAuthority: rpcInfo.freezeAuthority,
+        transferFeeBps: rpcInfo.transferFeeBps,
+      })
+    }),
+  )
+
+  if (jupUsed) endpointsUsed.push('api.jup.ag/swap/v2/order')
+  if (rpcInspected) endpointsUsed.push('solana-rpc:getAccountInfo(token2022/xStocks)')
+
+  // Step 3: 30-Day SPL Transfer Burn Rate & Runway (deduplicated on tx_hash)
+  const xferRows: any[] = Array.isArray(xferRes.data?.data) ? xferRes.data.data : []
+  let inCount = 0
+  let outCount = 0
+  let burn30dUsd = 0
+  const seenOutTx = new Set<string>()
+  const uniqueTxs = new Set<string>()
+  if (xferRes.data) endpointsUsed.push(xferRes.source)
+
+  for (const row of xferRows) {
+    const a = row?.attributes || {}
+    const txHash = String(a.tx_hash || row?.id || '')
+    if (txHash) uniqueTxs.add(txHash)
+    const dir = String(a.direction || '').toLowerCase()
+    if (dir === 'in') {
+      inCount++
+    } else if (dir === 'out') {
+      outCount++
+      const mint = String(a.token_address || '')
+      const dedupeKey = `${txHash}:${mint}`
+      if (seenOutTx.has(dedupeKey)) continue
+      seenOutTx.add(dedupeKey)
+      const dec = asNum(a.decimals) ?? 6
+      const amt = asNum(a.amount) ?? (asNum(a.amount_raw) !== null ? Number(a.amount_raw) / 10 ** dec : 0)
+      const px = priceByMint.get(mint) ?? 0
+      if (amt > 0 && px > 0) {
+        burn30dUsd += amt * px
+      }
+    }
+  }
+  const nativeSigsCount = Array.isArray(sigsRes?.result) ? sigsRes.result.length : 0
 
   let realizedPnlUsd: number | null = null
   let unrealizedPnlUsd: number | null = null
@@ -490,11 +1004,39 @@ export async function auditSolanaTreasury(params: {
     unrealizedPnlUsd = asNum(p.unrealized_pnl_usd ?? p.total_unrealized_pnl_usd)
   }
 
+  const enrichedInputs = rawHoldings.map((h) => {
+    const extra = enrichmentMap.get(h.mint)
+    const mult = extra?.xStocksMultiplier ?? null
+    return {
+      mint: h.mint,
+      symbol: h.symbol,
+      balance: h.balance,
+      adjustedBalance: mult ? h.balance * mult : h.balance,
+      valueUsd: h.valueUsd,
+      realizableExitUsd: extra?.realizableExitUsd ?? h.valueUsd,
+      exitQuoteSource: extra?.exitQuoteSource,
+      xStocksMultiplier: mult,
+      permanentDelegate: extra?.permanentDelegate ?? null,
+      freezeAuthority: extra?.freezeAuthority ?? null,
+      transferFeeBps: extra?.transferFeeBps ?? null,
+    }
+  })
+
   return scoreTreasuryDeterministically({
-    wallet: params.wallet,
-    holdings,
+    wallet: targetVault,
+    squads,
+    holdings: enrichedInputs,
     realizedPnlUsd,
     unrealizedPnlUsd,
+    burnRate30dUsd: xferRes.data ? Math.round(burn30dUsd * 100) / 100 : null,
+    splTransfers30d: {
+      windowDays: 30,
+      inCount,
+      outCount,
+      uniqueTxCount: uniqueTxs.size,
+      nativeSolSignaturesSampled: nativeSigsCount,
+      note: 'CoinGecko Dec 1 /transfers covers SPL token outflows over 30d (deduped by tx_hash); native SOL tx signatures sampled separately via Solana RPC.',
+    },
     mode: balRes.livePro ? 'analyst_live' : 'demo_fallback',
     endpointsUsed,
   })

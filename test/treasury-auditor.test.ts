@@ -14,28 +14,71 @@ test('validates Solana base58 pubkeys strictly', () => {
   assert.equal(isSolanaPubkey(''), false)
 })
 
-test('flags CRITICAL when DAO treasury holds <15% stablecoins and >75% single volatile asset', () => {
+test('computes Squads v4 REBALANCE_REQUIRED, liquidity haircut bps, 30d burn runway, and xStocks adjustments', () => {
   const report = scoreTreasuryDeterministically({
     wallet: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
+    squads: {
+      isSquadsMultisig: true,
+      inputAddress: 'SqdsMultisig1111111111111111111111111111111',
+      multisigPda: 'SqdsMultisig1111111111111111111111111111111',
+      vaultPda: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
+      vaultIndex: 0,
+      threshold: 2,
+      membersCount: 3,
+      transactionIndex: '13',
+      staleTransactionIndex: '0',
+    },
     holdings: [
-      { mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263', symbol: 'BONK', balance: 1e9, valueUsd: 88_000 },
-      { mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', symbol: 'USDC', balance: 12_000, valueUsd: 12_000 },
+      {
+        mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+        symbol: 'BONK',
+        balance: 1e9,
+        valueUsd: 78_000,
+        realizableExitUsd: 72_000,
+        exitQuoteSource: 'api.jup.ag/swap/v2/order',
+      },
+      {
+        mint: 'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh',
+        symbol: 'NVDAx',
+        balance: 100,
+        adjustedBalance: 102.5,
+        valueUsd: 12_000,
+        realizableExitUsd: 11_800,
+        xStocksMultiplier: 1.025,
+      },
+      {
+        mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+        symbol: 'USDC',
+        balance: 10_000,
+        valueUsd: 10_000,
+        realizableExitUsd: 10_000,
+      },
     ],
     realizedPnlUsd: 4200,
     unrealizedPnlUsd: -11500,
+    burnRate30dUsd: 6000, // $200/day -> 50 days runway on $10K USDC
     mode: 'analyst_live',
     endpointsUsed: ['pro-api.coingecko.com/api/v3/onchain/wallets/balances'],
     nowIso: '2026-12-13T00:00:00.000Z',
   })
 
-  assert.equal(report.overallVerdict, 'CRITICAL')
+  assert.equal(report.overallVerdict, 'REBALANCE_REQUIRED')
   assert.equal(report.totalUsd.value, 100_000)
-  assert.equal(report.stablecoinRatioPct.value, 12)
-  assert.equal(report.topHoldingConcentrationPct.value, 88)
-  assert.ok(report.riskyPositions.length >= 1)
+  assert.equal(report.realizableExitNavUsd.value, 93_800)
+  assert.equal(report.liquidityHaircutBps.value, 620)
+  assert.equal(report.stablecoinRatioPct.value, 10)
+  assert.equal(report.dailyBurnUsd.value, 200)
+  assert.equal(report.runwayDays.value, 50)
+  assert.equal(report.xStocksPositions.length, 1)
+  assert.equal(report.xStocksPositions[0].scaledUiMultiplier, 1.025)
+  assert.equal(report.rebalancePlan.required, true)
+  assert.equal(report.rebalancePlan.usdcDeficitUsd, 20_000)
+  assert.ok(report.memoByteLength <= 566)
+  assert.ok(report.memoDigest.includes('"haircut_bps":620'))
+  assert.ok(report.memoDigest.includes('"sqds_tx":"14"'))
 })
 
-test('scores HEALTHY for diversified treasury with >=30% stablecoins', () => {
+test('scores HEALTHY for diversified treasury with >=30% stablecoins and zero fabricated PnL', () => {
   const report = scoreTreasuryDeterministically({
     wallet: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
     holdings: [
@@ -53,6 +96,7 @@ test('scores HEALTHY for diversified treasury with >=30% stablecoins', () => {
   assert.equal(report.stablecoinRatioPct.value, 60)
   assert.equal(report.realizedPnlUsd.status, 'unavailable')
   assert.equal(report.realizedPnlUsd.value, null)
+  assert.equal(report.runwayDays.status, 'unavailable')
 })
 
 test('simulates 3-tier exit depth verdicts deterministically from pool liquidity', async () => {
@@ -70,12 +114,13 @@ test('simulates 3-tier exit depth verdicts deterministically from pool liquidity
   assert.equal(scenarios[2].verdict, 'ILLIQUID_TRAP')
 })
 
-test('builds deterministic <=566-byte canonical SPL Memo v2 JSON with SHA-256 evidence digest', () => {
+test('builds deterministic ~347-byte <=566B canonical SPL Memo v2 JSON with SHA-256 evidence digest', () => {
   const m = buildCanonicalMemoV2({
     vault: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
     verdict: 'REBALANCE_REQUIRED',
     navUsd: 1_482_500.42,
-    stablePct: 14.2,
+    exitNavUsd: 1_391_040.18,
+    haircutBps: 617,
     maxConcPct: 64.2,
     flags: ['CONC>40%', 'FREEZE_AUTH:1', 'XSTOCK_DRIP:2'],
     squadsTxIndex: '14',
@@ -85,6 +130,8 @@ test('builds deterministic <=566-byte canonical SPL Memo v2 JSON with SHA-256 ev
   assert.ok(m.byteLength <= 566, `Memo too large: ${m.byteLength}`)
   assert.equal(m.evSha256.length, 64)
   assert.ok(m.json.startsWith('{"ev_sha256":'))
+  assert.ok(m.json.includes('"exit_usd":"1391040.18"'))
+  assert.ok(m.json.includes('"haircut_bps":617'))
   assert.ok(m.compactPipe.startsWith('LG1|V:REBALANCE_REQUIRED|'))
 })
 

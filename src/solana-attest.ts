@@ -1,6 +1,5 @@
+import { Buffer } from 'node:buffer'
 import {
-  Connection,
-  Keypair,
   PublicKey,
   TransactionInstruction,
   TransactionMessage,
@@ -13,23 +12,64 @@ export interface DraftedAttestationTx {
   cluster: 'devnet' | 'mainnet-beta'
   payer: string
   memo: string
+  memoByteLength: number
   recentBlockhash: string
   serializedTxBase64: string
   instructions: Array<{ programId: string; dataUtf8: string }>
 }
 
+async function fetchBlockhash(cluster: 'devnet' | 'mainnet-beta', rpcUrl?: string): Promise<string> {
+  const rawList =
+    cluster === 'devnet'
+      ? [rpcUrl, 'https://solana-devnet-rpc.publicnode.com', 'https://api.devnet.solana.com']
+      : [rpcUrl, 'https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com']
+  const candidates = Array.from(new Set(rawList.filter((u): u is string => Boolean(u))))
+  let lastErr = 'no rpc responded'
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'getLatestBlockhash',
+          params: [{ commitment: 'confirmed' }],
+        }),
+      })
+      if (!res.ok) {
+        lastErr = `${url} -> HTTP ${res.status}`
+        continue
+      }
+      const j: any = await res.json()
+      const bh = j?.result?.value?.blockhash
+      if (typeof bh === 'string' && bh.length > 20) return bh
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err)
+    }
+  }
+  throw new Error(`Failed to fetch Solana blockhash: ${lastErr}`)
+}
+
+/**
+ * Builds an SPL Memo v2 instruction.
+ * Uses unsigned keys: [] for canonical JSON payloads (>200B, up to 566 UTF-8 bytes)
+ * and explicit payer signer verification for compact pipe digests (<=200B).
+ */
 export function buildMemoInstruction(memo: string, signer: PublicKey): TransactionInstruction {
-  const truncated = memo.slice(0, 220)
+  const bytes = Buffer.from(memo, 'utf8')
+  const trimmed = bytes.length > 566 ? bytes.subarray(0, 566) : bytes
+  const keys = trimmed.length <= 200 ? [{ pubkey: signer, isSigner: true, isWritable: false }] : []
   return new TransactionInstruction({
     programId: MEMO_PROGRAM_ID,
-    keys: [{ pubkey: signer, isSigner: true, isWritable: false }],
-    data: Buffer.from(truncated, 'utf8'),
+    keys,
+    data: trimmed,
   })
 }
 
 /**
- * Builds an unsigned Solana Memo VersionedTransaction ready for client signing (Squads, Phantom,
- * Solflare, or Solana Actions / Blinks) so no private key ever enters the agent prompt.
+ * Builds an unsigned Solana Memo v0 VersionedTransaction ready for client signing (Squads, Phantom,
+ * Solflare, or Solana Actions v2.2 Blinks) so no private key ever enters the agent or server.
  */
 export async function draftUnsignedMemoAttestation(params: {
   payer: string
@@ -37,21 +77,18 @@ export async function draftUnsignedMemoAttestation(params: {
   cluster?: 'devnet' | 'mainnet-beta'
   rpcUrl?: string
 }): Promise<DraftedAttestationTx> {
-  const cluster = params.cluster || 'devnet'
-  const rpc =
-    params.rpcUrl ||
-    (cluster === 'mainnet-beta' ? 'https://api.mainnet-beta.solana.com' : 'https://api.devnet.solana.com')
-  const conn = new Connection(rpc, 'confirmed')
+  const cluster = params.cluster || 'mainnet-beta'
   const payerKey = new PublicKey(params.payer)
-  const { blockhash } = await conn.getLatestBlockhash('confirmed')
-  const cleanMemo = params.memo.slice(0, 220)
+  const blockhash = await fetchBlockhash(cluster, params.rpcUrl)
 
+  const rawBytes = Buffer.from(params.memo, 'utf8')
+  const cleanMemo = rawBytes.length > 566 ? rawBytes.subarray(0, 566).toString('utf8') : params.memo
   const ix = buildMemoInstruction(cleanMemo, payerKey)
   const msg = new TransactionMessage({
     payerKey,
     recentBlockhash: blockhash,
     instructions: [ix],
-  }).compileToLegacyMessage()
+  }).compileToV0Message()
 
   const tx = new VersionedTransaction(msg)
   const serializedTxBase64 = Buffer.from(tx.serialize()).toString('base64')
@@ -60,41 +97,9 @@ export async function draftUnsignedMemoAttestation(params: {
     cluster,
     payer: payerKey.toBase58(),
     memo: cleanMemo,
+    memoByteLength: Buffer.byteLength(cleanMemo, 'utf8'),
     recentBlockhash: blockhash,
     serializedTxBase64,
     instructions: [{ programId: MEMO_PROGRAM_ID.toBase58(), dataUtf8: cleanMemo }],
-  }
-}
-
-/**
- * Optional server-side Devnet attester (strictly Devnet, using env keypair) for live verifiable Solscan stamps.
- */
-export async function broadcastDevnetAttestation(params: {
-  memo: string
-  secretKeyJson: string
-  rpcUrl?: string
-}): Promise<{ signature: string; solscanUrl: string; memo: string }> {
-  const secretBytes = Uint8Array.from(JSON.parse(params.secretKeyJson) as number[])
-  const signer = Keypair.fromSecretKey(secretBytes)
-  const conn = new Connection(params.rpcUrl || 'https://api.devnet.solana.com', 'confirmed')
-  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed')
-  const cleanMemo = params.memo.slice(0, 220)
-
-  const ix = buildMemoInstruction(cleanMemo, signer.publicKey)
-  const msg = new TransactionMessage({
-    payerKey: signer.publicKey,
-    recentBlockhash: blockhash,
-    instructions: [ix],
-  }).compileToLegacyMessage()
-
-  const tx = new VersionedTransaction(msg)
-  tx.sign([signer])
-  const signature = await conn.sendTransaction(tx)
-  await conn.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed')
-
-  return {
-    signature,
-    solscanUrl: `https://solscan.io/tx/${signature}?cluster=devnet`,
-    memo: cleanMemo,
   }
 }

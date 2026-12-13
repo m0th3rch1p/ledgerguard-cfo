@@ -1,41 +1,44 @@
-# LedgerGuard MCP — Zero-Hallucination Solana Squads v4 Treasury & Exit-Depth Auditor
+# LedgerGuard MCP — Autonomous Squads v4 Multisig CFO & Treasury Auditor
 
-> **Built specifically for CoinGecko *Long Tail: AI Agents* Track Idea #3 ("Treasury agent for Squads multisigs"):** Inspects Solana DAO, Squads v4 Vault 0, and SME treasuries via CoinGecko's **December 1, 2026 Solana Wallets API** (`/balances`, `/pnl`, `/transfers`), stress-tests realizable exit liquidity across **$10K / $50K / $250K** via Jupiter quotes, checks **Token-2022 `ScaledUiAmountConfig` (`xStocks`)** and `permanentDelegate` extensions directly on Solana RPC, and emits an **atomic unsigned Solana v0 `VersionedTransaction`** bundling **Squads v4 (`vaultTransactionCreate` + `proposalCreate`)** with a deterministic **≤566-byte SHA-256 SPL Memo v2** verdict stamp.
+> **Purpose-built for CoinGecko *Long Tail: AI Agents* Track Idea #3 ("Treasury agent for Squads multisigs"):** Input any **Squads v4 Multisig PDA** (or Solana Vault/Wallet) to automatically read on-chain threshold/members/txIndex and derive **Vault 0 PDA**, ingest CoinGecko's **December 1, 2026 Solana Wallets API** (`/balances`, `/pnl`, paired 30-day `/transfers`), compute **30-day trailing burn rate & days of runway**, inspect **Token-2022 `xStocks` (`ScaledUiAmountConfig`)**, `permanentDelegate`, and `transferFeeConfig` directly via Solana RPC, price **Nominal NAV vs. Realizable Exit NAV (`haircut_bps`)** via live **Jupiter Swap V2 (`api.jup.ag/swap/v2/order`)**, and output a **single atomic unsigned Solana v0 `VersionedTransaction`** bundling **Squads v4 (`vaultTransactionCreate` + `proposalCreate`)** + a **≤566-byte canonical key-sorted SHA-256 SPL Memo v2** verdict stamp.
 
 - **Track:** CoinGecko *Long Tail* Hackathon — **AI Agents**
-- **Live Verifier, Remote Stateless HTTP MCP & Solana Actions:** `https://ledgerguard-mcp.binasta.workers.dev`
-  - Remote MCP Endpoint: `POST https://ledgerguard-mcp.binasta.workers.dev/mcp`
-  - Solana Actions Manifest: `GET https://ledgerguard-mcp.binasta.workers.dev/actions.json`
-- **Security Hardening:** Pinned to **`@modelcontextprotocol/sdk@^1.32.2`** (immune to **CVE-2026-25536**) with zero private keys on server and strict per-request stateless isolation.
+- **Live Verifier, Spec-Compliant Remote HTTP MCP & Solana Actions v2.2 Blink:** `https://ledgerguard-mcp.binasta.workers.dev`
+  - Remote Streamable HTTP MCP: `POST https://ledgerguard-mcp.binasta.workers.dev/mcp` *(handles `initialize`, `notifications/initialized` → `202`, `ping`, `tools/list` [4 tools], `tools/call`)*
+  - Solana Actions v2.2 Blink: `GET` & `POST https://ledgerguard-mcp.binasta.workers.dev/api/actions/attest` *(with `X-Action-Version: 2.2` & `X-Blockchain-Ids`)*
+  - Squads v4 Proposal Builder REST: `POST https://ledgerguard-mcp.binasta.workers.dev/api/squads/proposal`
+- **Security Hardening:** Pinned to **`@modelcontextprotocol/sdk@^1.32.2`** (immune to **CVE-2026-25536**), zero private keys ever touch server or prompts, zero competitor feed misattribution.
 - **Demo Video (≤ 3:00):** `[ATTACH_PUBLIC_DEMO_VIDEO_URL]`
 
 ---
 
 ## Why LedgerGuard Separates From Generic Token-DD Wrappers
 
-| Capability | Typical Hackathon Token-DD Bot | LedgerGuard MCP |
+| Capability | Commodity Token-DD MCP | LedgerGuard MCP v2 |
 |---|---|---|
-| **CoinGecko Dec 1 Solana Wallets API** (`/balances`, `/pnl`, `/transfers`) | Omitted | Full live multi-holding NAV, PnL & 7d SPL burn telemetry |
-| **Token-2022 `xStocks` & Control Checks** | Basic SPL only | Inspects `mintAuthority`, `freezeAuthority`, `permanentDelegate` & `ScaledUiAmountConfig` |
-| **Multi-Size Exit Depth ($10K/$50K/$250K)** | Single spot price | Live 3-tier Jupiter quote stress test + reserve bound fallback |
-| **Squads v4 Multisig Execution** | Read-only chat | Atomic unsigned `vaultTransactionCreate` + `proposalCreate` + clickable `app.squads.so` URL |
-| **On-Chain Verifiable Proof** | Off-chain text | Deterministic key-sorted JSON **SPL Memo v2** (≤566B) with **SHA-256 `ev_sha256`** evidence digest |
-| **Real-Time New-Token Streaming** | Polling only | Includes **CoinGecko Analyst `OnchainNewToken` (`G4`) WebSocket Sentinel** (`src/g4-sentinel.ts`) |
-| **Zero-Hallucination Guarantee** | LLM guesses missing values | Every number wrapped in `{ value, source, status: "grounded" \| "unavailable" }`; refuses `PASS` when data is unavailable |
+| **Squads v4 Governance Resolution** | None | Reads live `SQDS4ep65...` Multisig PDA (`threshold`, `members`, `transactionIndex`) & derives Vault 0 PDA |
+| **CoinGecko Dec 1 Solana Wallets API** | Omitted | Full live `/balances` (`data.attributes.balances`), `/pnl`, and paired 30-day `/transfers` burn & runway |
+| **Token-2022 `xStocks` & Control Checks** | Basic SPL only | Solana RPC `mintAuthority`, `freezeAuthority`, `permanentDelegate`, `transferFeeConfig` & `ScaledUiAmountConfig` |
+| **Realizable Exit NAV Haircut** | Constant-product guess or retiring v1 host | Live **Jupiter Swap V2** (`api.jup.ag/swap/v2/order`) across Vault holdings & $10K/$50K/$250K tiers |
+| **Atomic Squads v4 Rebalance Proposal** | Read-only chat | Single unsigned v0 tx: `vaultTransactionCreate` + `proposalCreate` + clickable `app.squads.so` link |
+| **Canonical On-Chain Verifiable Proof** | Off-chain text | Deterministic key-sorted JSON **SPL Memo v2** (≤566B unsigned) with **SHA-256 `ev_sha256`**, `nav_usd`, `exit_usd`, `haircut_bps` |
+| **Real-Time New-Token Streaming** | Polling only | Includes CoinGecko Analyst **`OnchainNewToken` (`G4`) WebSocket Sentinel** (`src/g4-sentinel.ts`) |
+| **Zero-Hallucination Guarantee** | LLM fills blanks | Every metric wrapped in `{ value, source, fetchedAt, status: "grounded" \| "unavailable" }` across Worker, MCP & CLI; refuses `PASS` when data is unavailable |
 
 ---
 
 ## How CoinGecko API is Used
 
-| Capability | CoinGecko Analyst Endpoint | Source File |
+| Capability | CoinGecko Endpoint | Source File |
 |---|---|---|
-| Solana Wallet SPL & Native Balances *(Dec 1 Analyst)* | `GET /api/v3/onchain/wallets/{address}/balances?networks=solana` | `src/treasury-auditor.ts`, `src/worker.ts` |
-| Solana Wallet Realized & Unrealized PnL *(Analyst)* | `GET /api/v3/onchain/wallets/{address}/pnl?networks=solana` | `src/treasury-auditor.ts`, `src/worker.ts` |
-| Solana 7-Day SPL Token Transfers *(Dec 1 Analyst)* | `GET /api/v3/onchain/networks/solana/wallets/{address}/transfers` | `src/worker.ts` |
-| Token Price, FDV, 24h Volume & DEX Reserves | `GET /api/v3/onchain/networks/solana/tokens/{address}` | `src/treasury-auditor.ts`, `src/worker.ts` |
-| Token GT Security Score & Metadata | `GET /api/v3/onchain/networks/solana/tokens/{address}/info` | `src/treasury-auditor.ts`, `src/worker.ts` |
-| Top-40 Solana Holder Concentration *(Analyst)* | `GET /api/v3/onchain/networks/solana/tokens/{address}/top_holders` | `src/treasury-auditor.ts`, `src/worker.ts` |
-| Real-Time Launchpad & Graduated Token Stream *(Analyst)* | `wss://stream.coingecko.com/v1` (`OnchainNewToken` G4 channel) | `src/g4-sentinel.ts` |
+| Vault SPL & Native Balances *(Dec 1 Analyst)* | `GET /api/v3/onchain/wallets/{vault}/balances?networks=solana` | `src/treasury-auditor.ts` |
+| Vault Realized & Unrealized PnL *(Analyst)* | `GET /api/v3/onchain/wallets/{vault}/pnl?networks=solana` | `src/treasury-auditor.ts` |
+| 30-Day SPL Transfer Burn & Runway *(Dec 1 Analyst)* | `GET /api/v3/onchain/networks/solana/wallets/{vault}/transfers?from=...&to=...` | `src/treasury-auditor.ts` |
+| Token Price, FDV, 24h Volume & DEX Reserves | `GET /api/v3/onchain/networks/solana/tokens/{mint}` | `src/treasury-auditor.ts` |
+| Token GT Security Score & Metadata | `GET /api/v3/onchain/networks/solana/tokens/{mint}/info` | `src/treasury-auditor.ts` |
+| DEX Pool Addresses (for LP Vault Exclusion) | `GET /api/v3/onchain/networks/solana/tokens/{mint}/pools` | `src/treasury-auditor.ts` |
+| Top-40 Non-LP Holder Concentration *(Analyst)* | `GET /api/v3/onchain/networks/solana/tokens/{mint}/top_holders?holders=40` | `src/treasury-auditor.ts` |
+| Real-Time Launchpad & Graduated Stream *(Analyst)* | `wss://stream.coingecko.com/v1` (`OnchainNewToken` G4 channel) | `src/g4-sentinel.ts` |
 
 *Market & on-chain data provided by [CoinGecko API](https://www.coingecko.com/en/api).*
 
@@ -43,10 +46,10 @@
 
 ## How Solana is Used
 
-- **Squads v4 Multisig Proposals (`@sqds/multisig`):** Derives `vaultPda`, `transactionPda`, and `proposalPda`, fetches live `transactionIndex`, and compiles an atomic unsigned Solana v0 `VersionedTransaction` combining `vaultTransactionCreate` + `proposalCreate` + `SPL Memo v2` (`src/squads-proposal.ts`).
-- **Solana RPC Token-2022 & Authority Inspection:** Live `getAccountInfo (jsonParsed)` queries for `mintAuthority`, `freezeAuthority`, `permanentDelegate`, and `xStocks` `scaledUiAmountConfig` (`src/treasury-auditor.ts`, `src/worker.ts`).
-- **SPL Memo v2 (`MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr`):** Canonical key-sorted JSON verdicts with SHA-256 `ev_sha256` under the 566-byte unsigned limit (`src/squads-proposal.ts`, `src/solana-attest.ts`).
-- **Solana Actions / Blinks:** Serves `/actions.json` and `/api/actions/attest`.
+- **Squads v4 Multisig Program (`@sqds/multisig@2.1.4`):** Inspects `SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf` multisig accounts, derives `vaultPda`, `transactionPda`, and `proposalPda`, and compiles an atomic unsigned Solana v0 `VersionedTransaction` bundling `vaultTransactionCreate` + `proposalCreate` + `SPL Memo v2` (`src/squads-proposal.ts`). Runs identically on both local Node stdio MCP and Cloudflare Workers (`nodejs_compat`).
+- **Solana RPC Token-2022 & Native Activity:** Live `getAccountInfo(jsonParsed)` for `mintAuthority`, `freezeAuthority`, `permanentDelegate`, `transferFeeConfig`, and `xStocks` `scaledUiAmountConfig`, plus `getSignaturesForAddress` alongside CoinGecko's SPL-only `/transfers` feed (`src/treasury-auditor.ts`).
+- **Jupiter Swap V2 (`api.jup.ag/swap/v2/order`):** Real-time CLMM/DLMM/xStocks exit-liquidity pricing and 3-tier `$10K / $50K / $250K` stress testing.
+- **SPL Memo v2 (`MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr`) & Solana Actions v2.2 Blinks:** Serves `/actions.json`, `GET /api/actions/attest`, and `POST /api/actions/attest` returning live base64 unsigned v0 Memo transactions with `X-Action-Version: 2.2` and `X-Blockchain-Ids`.
 
 ---
 
@@ -62,24 +65,35 @@ npm run typecheck
 ### 2. Run CLI or G4 WebSocket Sentinel
 ```bash
 cp .env.example .env
-npm run cli -- token JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN
-npm run cli -- treasury 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU
+# Audit a live Mainnet 2-of-3 Squads v4 Multisig PDA (auto-derives Vault 0 PDA + Jupiter Swap V2 exit haircut):
+npm run cli -- treasury DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT
+# Build atomic unsigned Squads v4 Proposal #4 + canonical SHA-256 SPL Memo v2 (866B v0 tx):
+npm run cli -- squads-propose DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT 6n75Y54KmcNPwKfBs2qBdVLZcRr7vc7i4vNKvVUYweqZ mainnet-beta
+# Audit regulated Token-2022 xStock (NVDAx) with ScaledUiAmountConfig + 3-tier exit depth:
+npm run cli -- token Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh
 # Requires COINGECKO_PRO_API_KEY (Analyst+):
 npm run watch:g4
 ```
 
-### 3. Plug Into Claude Desktop / Cursor (`claude_desktop_config.json`)
-**Remote HTTP MCP (zero local install):**
+### 3. Connect MCP Clients (4 Tools)
+**Claude Code (Native Remote HTTP):**
+```bash
+claude mcp add --transport http ledgerguard https://ledgerguard-mcp.binasta.workers.dev/mcp
+```
+
+**Claude Desktop (`claude_desktop_config.json` via `mcp-remote` bridge):**
 ```json
 {
   "mcpServers": {
     "ledgerguard": {
-      "url": "https://ledgerguard-mcp.binasta.workers.dev/mcp"
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "https://ledgerguard-mcp.binasta.workers.dev/mcp"]
     }
   }
 }
 ```
-**Local Stdio MCP (includes Squads v4 proposal tool):**
+
+**Local Stdio MCP (Direct Node 22+):**
 ```json
 {
   "mcpServers": {
@@ -93,3 +107,11 @@ npm run watch:g4
   }
 }
 ```
+
+---
+
+## Screenshots
+
+> *(Add 2–4 screenshots before submitting: (1) Live Cloudflare Judge Verifier auditing a Squads v4 Multisig/Vault with Nominal vs. Realizable Exit NAV + 30d Runway, (2) Atomic Unsigned Squads v4 + SHA-256 SPL Memo v2 proposal JSON output, (3) Claude Code / MCP Inspector executing `audit_squads_treasury` & `build_squads_rebalance_proposal`, (4) Solana Actions v2.2 Blink `POST /api/actions/attest` response.)*
+
+*Market & on-chain data provided by [CoinGecko API](https://www.coingecko.com/en/api).*
