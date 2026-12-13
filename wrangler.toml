@@ -1,0 +1,8 @@
+name = "ledgerguard-mcp"
+main = "src/worker.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com"
+SOLANA_DEVNET_RPC_URL = "https://api.devnet.solana.com"
+# Set via: npx wrangler secret put COINGECKO_PRO_API_KEY

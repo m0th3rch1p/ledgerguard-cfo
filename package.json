@@ -1,0 +1,30 @@
+{
+  "name": "ledgerguard-mcp",
+  "version": "1.1.0",
+  "description": "Zero-hallucination Solana Squads v4 DAO & SME Treasury Auditor (MCP Server, CLI, G4 Sentinel, and Cloudflare Verifier) powered by CoinGecko Analyst API + SPL Memo v2.",
+  "type": "module",
+  "bin": {
+    "ledgerguard": "./src/cli.ts"
+  },
+  "scripts": {
+    "mcp": "node --experimental-strip-types src/mcp-server.ts",
+    "cli": "node --experimental-strip-types src/cli.ts",
+    "watch:g4": "node --experimental-strip-types src/g4-sentinel.ts",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "worker:dev": "wrangler dev",
+    "worker:deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@solana/web3.js": "^1.98.0",
+    "@sqds/multisig": "^2.1.4",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.0.0"
+  }
+}
