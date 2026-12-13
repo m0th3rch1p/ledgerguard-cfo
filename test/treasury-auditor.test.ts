@@ -74,9 +74,40 @@ test('computes Squads v4 REBALANCE_REQUIRED, liquidity haircut bps, 30d burn run
   assert.equal(report.xStocksPositions[0].scaledUiMultiplier, 1.025)
   assert.equal(report.rebalancePlan.required, true)
   assert.equal(report.rebalancePlan.usdcDeficitUsd, 20_000)
+  assert.ok(report.rebalancePlan.recommendedTrimRawUnits && /^\d+$/.test(report.rebalancePlan.recommendedTrimRawUnits))
   assert.ok(report.memoByteLength <= 566)
   assert.ok(report.memoDigest.includes('"haircut_bps":620'))
   assert.ok(report.memoDigest.includes('"sqds_tx":"14"'))
+})
+
+test('computes liquidity-bounded TWAP tranche sizing and BigInt raw units when full dump exceeds maxSwapHaircutBps', () => {
+  const report = scoreTreasuryDeterministically({
+    wallet: '5uQ5bHd37dezXPcRaWNYiPfYYXyr2vcgUR5ogJZeC4NP',
+    policy: { targetStablePct: 30, maxSingleAssetPct: 40, maxSwapHaircutBps: 300 },
+    holdings: [
+      {
+        mint: 'FUWA4W5jqJgmyUjr2BaxWDu1pD4zkj7HXSDo5zTqpump',
+        symbol: 'NEMO',
+        balance: 9_000_000,
+        balanceRaw: '9000000000000',
+        decimals: 6,
+        valueUsd: 2400,
+        realizableExitUsd: 1780, // 25.83% haircut (2583 bps)
+      },
+    ],
+    realizedPnlUsd: null,
+    unrealizedPnlUsd: null,
+    mode: 'analyst_live',
+    endpointsUsed: ['pro-api.coingecko.com/api/v3/onchain/wallets/balances'],
+  })
+
+  assert.equal(report.rebalancePlan.required, true)
+  assert.equal(report.rebalancePlan.recommendedTrimUsd, 720)
+  assert.equal(report.rebalancePlan.recommendedTrimRawUnits, '2700000000000')
+  assert.equal(report.rebalancePlan.tranchePlan.strategy, 'LIQUIDITY_BOUNDED_TWAP_TRANCHE')
+  assert.ok(report.rebalancePlan.tranchePlan.requiredTranches >= 3)
+  assert.ok(report.rebalancePlan.tranchePlan.tranche1Usd < 720)
+  assert.ok(report.rebalancePlan.tranchePlan.tranche1RawUnits && BigInt(report.rebalancePlan.tranchePlan.tranche1RawUnits) > 0n)
 })
 
 test('scores HEALTHY for diversified treasury with >=30% stablecoins and zero fabricated PnL', () => {

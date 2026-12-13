@@ -1,56 +1,50 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="600" height="600" viewBox="0 0 600 600">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#070A12"/>
-      <stop offset="100%" stop-color="#11182B"/>
-    </linearGradient>
-  </defs>
-  <rect width="600" height="600" rx="28" fill="url(#bg)"/>
-  <rect x="16" y="16" width="568" height="568" rx="22" fill="none" stroke="#1E293B" stroke-width="2"/>
+  <rect width="600" height="600" rx="20" fill="#090B10"/>
+  <rect x="14" y="14" width="572" height="572" rx="16" fill="none" stroke="#1E2636" stroke-width="1.5"/>
 
-  <!-- Header -->
-  <rect x="36" y="36" width="290" height="28" rx="14" fill="#172554" stroke="#3B82F6" stroke-width="1"/>
-  <text x="50" y="55" fill="#93C5FD" font-family="DejaVu Sans,Arial,sans-serif" font-size="12" font-weight="700">SQUADS V4 • 2-OF-3 • TX #3</text>
+  <!-- Top Rail -->
+  <rect x="34" y="34" width="292" height="28" rx="6" fill="#111827" stroke="#283449" stroke-width="1"/>
+  <text x="46" y="52" fill="#93C5FD" font-family="DejaVu Sans Mono,monospace" font-size="11.5" font-weight="700">SQUADS V4 • 2-OF-3 • TX #3</text>
 
-  <rect x="380" y="34" width="184" height="32" rx="10" fill="#4C0519" stroke="#F43F5E" stroke-width="1.5"/>
-  <text x="472" y="55" text-anchor="middle" fill="#F43F5E" font-family="DejaVu Sans,Arial,sans-serif" font-size="12.5" font-weight="900">REBALANCE_REQUIRED</text>
+  <rect x="376" y="32" width="190" height="32" rx="6" fill="#350B16" stroke="#F43F5E" stroke-width="1.25"/>
+  <text x="471" y="52" text-anchor="middle" fill="#F43F5E" font-family="DejaVu Sans,Arial,sans-serif" font-size="12" font-weight="800" letter-spacing="0.5">REBALANCE_REQUIRED</text>
 
-  <text x="36" y="102" fill="#FFFFFF" font-family="DejaVu Sans,Arial,sans-serif" font-size="26" font-weight="900">LedgerGuard CFO</text>
-  <text x="36" y="124" fill="#94A3B8" font-family="DejaVu Sans,Arial,sans-serif" font-size="13">Vault 0: 5uQ5bH..ZeC4NP  •  1 Holdings  •  ANALYST_LIVE</text>
+  <text x="34" y="98" fill="#F8FAFC" font-family="DejaVu Sans,Arial,sans-serif" font-size="25" font-weight="900">LedgerGuard CFO</text>
+  <text x="34" y="120" fill="#94A3B8" font-family="DejaVu Sans Mono,monospace" font-size="12">Vault 0: 5uQ5bH..ZeC4NP  |  1 Holdings  |  ANALYST_LIVE</text>
 
   <!-- Nominal vs Realizable Exit NAV -->
-  <rect x="36" y="144" width="256" height="106" rx="14" fill="#0B1120" stroke="#1E293B" stroke-width="1.5"/>
-  <text x="52" y="169" fill="#94A3B8" font-family="DejaVu Sans,Arial,sans-serif" font-size="11.5" font-weight="700">NOMINAL SPOT NAV (COINGECKO)</text>
-  <text x="52" y="206" fill="#FFFFFF" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="900">$2,336.24</text>
-  <text x="52" y="232" fill="#64748B" font-family="DejaVu Sans,Arial,sans-serif" font-size="11.5">Dec 1 Solana Wallets API</text>
+  <rect x="34" y="140" width="258" height="106" rx="10" fill="#0F141F" stroke="#1E2636" stroke-width="1"/>
+  <text x="50" y="164" fill="#64748B" font-family="DejaVu Sans,Arial,sans-serif" font-size="10.5" font-weight="800" letter-spacing="0.5">NOMINAL SPOT NAV (COINGECKO)</text>
+  <text x="50" y="202" fill="#F8FAFC" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="900">$1,954.58</text>
+  <text x="50" y="228" fill="#94A3B8" font-family="DejaVu Sans,Arial,sans-serif" font-size="11">Dec 1 Solana Wallets API</text>
 
-  <rect x="308" y="144" width="256" height="106" rx="14" fill="#0B1120" stroke="#F43F5E" stroke-width="1.5"/>
-  <text x="324" y="169" fill="#94A3B8" font-family="DejaVu Sans,Arial,sans-serif" font-size="11.5" font-weight="700">REALIZABLE EXIT NAV (JUP V2)</text>
-  <text x="324" y="206" fill="#FDA4AF" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="900">$1,741.51</text>
-  <text x="324" y="232" fill="#FB7185" font-family="DejaVu Sans,Arial,sans-serif" font-size="12" font-weight="700">Haircut: 2546 bps (25.46%)</text>
+  <rect x="308" y="140" width="258" height="106" rx="10" fill="#0F141F" stroke="#F43F5E" stroke-width="1.25"/>
+  <text x="324" y="164" fill="#64748B" font-family="DejaVu Sans,Arial,sans-serif" font-size="10.5" font-weight="800" letter-spacing="0.5">REALIZABLE EXIT NAV (JUP V2)</text>
+  <text x="324" y="202" fill="#FDA4AF" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="900">$1,379.29</text>
+  <text x="324" y="228" fill="#FB7185" font-family="DejaVu Sans Mono,monospace" font-size="11.5" font-weight="700">Haircut: 2943 bps (29.43%)</text>
 
-  <!-- Gauges -->
-  <rect x="36" y="268" width="528" height="148" rx="14" fill="#0B1120" stroke="#1E293B" stroke-width="1.5"/>
+  <!-- Policy Gauges -->
+  <rect x="34" y="264" width="532" height="148" rx="10" fill="#0F141F" stroke="#1E2636" stroke-width="1"/>
 
-  <text x="54" y="294" fill="#CBD5E1" font-family="DejaVu Sans,Arial,sans-serif" font-size="12" font-weight="700">USD STABLECOIN RESERVE (TARGET ≥30%)</text>
-  <text x="542" y="294" text-anchor="end" fill="#FB7185" font-family="DejaVu Sans,Arial,sans-serif" font-size="13" font-weight="900">0.0%</text>
-  <rect x="54" y="304" width="484" height="12" rx="6" fill="#1E293B"/>
-  <rect x="54" y="304" width="4" height="12" rx="6" fill="#F43F5E"/>
+  <text x="52" y="290" fill="#CBD5E1" font-family="DejaVu Sans,Arial,sans-serif" font-size="11" font-weight="700">USD STABLECOIN RESERVE (POLICY ≥30%)</text>
+  <text x="544" y="290" text-anchor="end" fill="#FB7185" font-family="DejaVu Sans Mono,monospace" font-size="12.5" font-weight="800">0.0%</text>
+  <rect x="52" y="300" width="492" height="10" rx="5" fill="#1B2333"/>
+  <rect x="52" y="300" width="4" height="10" rx="5" fill="#F43F5E"/>
 
-  <text x="54" y="344" fill="#CBD5E1" font-family="DejaVu Sans,Arial,sans-serif" font-size="12" font-weight="700">TOP SINGLE-ASSET CONCENTRATION (CAP 40%)</text>
-  <text x="542" y="344" text-anchor="end" fill="#FCD34D" font-family="DejaVu Sans,Arial,sans-serif" font-size="13" font-weight="900">100.0%</text>
-  <rect x="54" y="354" width="484" height="12" rx="6" fill="#1E293B"/>
-  <rect x="54" y="354" width="484" height="12" rx="6" fill="#F43F5E"/>
+  <text x="52" y="340" fill="#CBD5E1" font-family="DejaVu Sans,Arial,sans-serif" font-size="11" font-weight="700">TOP SINGLE-ASSET CONCENTRATION (CAP 40%)</text>
+  <text x="544" y="340" text-anchor="end" fill="#FCD34D" font-family="DejaVu Sans Mono,monospace" font-size="12.5" font-weight="800">100.0%</text>
+  <rect x="52" y="350" width="492" height="10" rx="5" fill="#1B2333"/>
+  <rect x="52" y="350" width="484" height="10" rx="5" fill="#F43F5E"/>
 
-  <text x="54" y="398" fill="#94A3B8" font-family="DejaVu Sans,Arial,sans-serif" font-size="12.5" font-weight="700">30d Burn &amp; Runway: <tspan fill="#E2E8F0">0 days ($0.03/d)</tspan></text>
+  <text x="52" y="394" fill="#64748B" font-family="DejaVu Sans,Arial,sans-serif" font-size="11.5" font-weight="700">30d Burn &amp; Runway: <tspan fill="#E2E8F0">0d runway ($0.01/d burn)</tspan></text>
 
-  <!-- Rebalance Action & SHA-256 Proof -->
-  <rect x="36" y="432" width="528" height="96" rx="14" fill="#10182C" stroke="#4F46E5" stroke-width="1.5"/>
-  <text x="54" y="458" fill="#A5B4FC" font-family="DejaVu Sans,Arial,sans-serif" font-size="12" font-weight="800">SQUADS V4 REBALANCE ACTION &amp; SPL MEMO V2 PROOF</text>
-  <text x="54" y="482" fill="#FFFFFF" font-family="DejaVu Sans,Arial,sans-serif" font-size="13.5" font-weight="700">Trim $700.87 NEMO → USDC (Deficit: $700.87)</text>
-  <text x="54" y="508" fill="#38BDF8" font-family="DejaVu Sans Mono,monospace" font-size="11">SHA-256: 17cbd4e2abdfc5e8be7c12e75edd8b957b01bd48045b... (336B)</text>
+  <!-- Squads Proposal & Proof -->
+  <rect x="34" y="428" width="532" height="100" rx="10" fill="#111728" stroke="#3B82F6" stroke-width="1"/>
+  <text x="52" y="454" fill="#93C5FD" font-family="DejaVu Sans,Arial,sans-serif" font-size="10.5" font-weight="800" letter-spacing="0.5">POLICY-BOUNDED SQUADS V4 PROPOSAL &amp; SHA-256 MEMO</text>
+  <text x="52" y="480" fill="#F8FAFC" font-family="DejaVu Sans,Arial,sans-serif" font-size="12.8" font-weight="700">Tranche 1/3: Trim $195.46 NEMO → USDC (≤300 bps cap)</text>
+  <text x="52" y="508" fill="#38BDF8" font-family="DejaVu Sans Mono,monospace" font-size="10.8">SHA-256: a2c65d7385bed8dd2cda3a954eff75e3f667fcf46d67.. (336B)</text>
 
   <!-- Attribution Footer -->
-  <text x="36" y="560" fill="#94A3B8" font-family="DejaVu Sans,Arial,sans-serif" font-size="11.5">Data provided by CoinGecko API • Jupiter Swap V2 • Squads v4 • SPL Memo v2</text>
-  <text x="564" y="560" text-anchor="end" fill="#64748B" font-family="DejaVu Sans,Arial,sans-serif" font-size="11">2026-12-13T04:28Z</text>
+  <text x="34" y="560" fill="#94A3B8" font-family="DejaVu Sans,Arial,sans-serif" font-size="11">Data provided by CoinGecko API • Jupiter Swap V2 • Squads v4</text>
+  <text x="566" y="560" text-anchor="end" fill="#64748B" font-family="DejaVu Sans Mono,monospace" font-size="10.5">2026-12-13T21:58Z</text>
 </svg>

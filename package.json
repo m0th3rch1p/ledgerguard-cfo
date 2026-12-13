@@ -1,6 +1,6 @@
 {
   "name": "ledgerguard-mcp",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "LedgerGuard CFO — Autonomous Squads v4 Multisig Treasury & Exit-NAV Proposal MCP (5 MCP Tools, 600x600 SVG Blinks, Dec 1 Solana Wallets + 30d Burn Runway, xStocks Token-2022, Jupiter Swap V2, G4 WebSocket).",
   "type": "module",
   "bin": {

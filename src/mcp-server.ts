@@ -14,51 +14,75 @@ const DEVNET_RPC = process.env.SOLANA_DEVNET_RPC_URL || 'https://api.devnet.sola
 
 const server = new McpServer({
   name: 'ledgerguard-cfo',
-  version: '2.1.0',
+  version: '2.2.0',
 })
 
 server.tool(
   'audit_squads_treasury',
-  'Audit a Squads v4 Multisig PDA (derives Vault 0 + threshold/members/txIndex) or Solana DAO/SME treasury via CoinGecko Dec 1 Wallets API (/balances, /pnl, 30d /transfers burn & runway with depleted-mint pricing), Token-2022 xStocks ScaledUiAmountConfig multipliers, and live Jupiter Swap V2 exit-NAV haircuts.',
+  'Audit a Squads v4 Multisig PDA (derives Vault 0 + threshold/members/txIndex) or Solana DAO/SME treasury via CoinGecko Dec 1 Wallets API (/balances, /pnl, 30d /transfers burn & runway), Token-2022 xStocks ScaledUiAmountConfig, live Jupiter Swap V2 exit-NAV haircuts, and liquidity-bounded policy tranche sizing.',
   {
     wallet: z.string().describe('Squads v4 Multisig PDA OR Solana Vault/Wallet pubkey (base58)'),
+    targetStablePct: z.number().min(5).max(90).optional().describe('Policy target USDC % (default 30)'),
+    maxSingleAssetPct: z.number().min(10).max(95).optional().describe('Max single volatile asset % (default 40)'),
+    maxSwapHaircutBps: z.number().min(25).max(5000).optional().describe('Max rebalance swap impact in bps before TWAP chunking (default 300)'),
+    minRunwayDays: z.number().min(14).max(730).optional().describe('Minimum stablecoin runway days (default 90)'),
   },
-  async ({ wallet }) => {
+  async ({ wallet, targetStablePct, maxSingleAssetPct, maxSwapHaircutBps, minRunwayDays }) => {
     if (!isSolanaPubkey(wallet)) {
       return { content: [{ type: 'text', text: JSON.stringify({ error: 'Invalid Solana pubkey' }) }], isError: true }
     }
-    const report = await auditSolanaTreasury({ wallet, proKey: PRO_KEY, rpcUrl: RPC_URL, jupiterApiKey: JUP_KEY })
+    const report = await auditSolanaTreasury({
+      wallet,
+      proKey: PRO_KEY,
+      rpcUrl: RPC_URL,
+      jupiterApiKey: JUP_KEY,
+      policy: { targetStablePct, maxSingleAssetPct, maxSwapHaircutBps, minRunwayDays },
+    })
     return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] }
   },
 )
 
 server.tool(
   'build_squads_rebalance_proposal',
-  'Build an atomic unsigned Solana v0 VersionedTransaction combining Squads v4 vaultTransactionCreate (wrapping compact Jupiter Swap V2 direct-route or Vault-0-signed rebalance directive) + proposalCreate + canonical <=566-byte SHA-256 SPL Memo v2 verdict stamp.',
+  'Build an atomic unsigned Solana v0 VersionedTransaction combining Squads v4 vaultTransactionCreate (packing ALT-resolved Jupiter Swap V2 rebalance swap when <=1232B, or Vault-0-signed rebalance execution directive) + proposalCreate + canonical <=566-byte SHA-256 SPL Memo v2 verdict stamp, sized to liquidity-bounded Tranche 1.',
   {
     multisigPda: z.string().describe('Squads v4 Multisig PDA (base58)'),
     proposerPubkey: z.string().describe('Multisig member pubkey with Proposer permission (base58)'),
     vaultIndex: z.number().int().min(0).default(0),
     cluster: z.enum(['mainnet-beta', 'devnet']).default('mainnet-beta'),
+    targetStablePct: z.number().min(5).max(90).optional(),
+    maxSingleAssetPct: z.number().min(10).max(95).optional(),
+    maxSwapHaircutBps: z.number().min(25).max(5000).optional(),
   },
-  async ({ multisigPda, proposerPubkey, vaultIndex, cluster }) => {
+  async ({ multisigPda, proposerPubkey, vaultIndex, cluster, targetStablePct, maxSingleAssetPct, maxSwapHaircutBps }) => {
     if (!isSolanaPubkey(multisigPda) || !isSolanaPubkey(proposerPubkey)) {
       return { content: [{ type: 'text', text: JSON.stringify({ error: 'Invalid multisigPda or proposerPubkey' }) }], isError: true }
     }
     const rpc = cluster === 'mainnet-beta' ? RPC_URL : DEVNET_RPC
-    const audit = await auditSolanaTreasury({ wallet: multisigPda, proKey: PRO_KEY, rpcUrl: RPC_URL, jupiterApiKey: JUP_KEY })
+    const audit = await auditSolanaTreasury({
+      wallet: multisigPda,
+      proKey: PRO_KEY,
+      rpcUrl: RPC_URL,
+      jupiterApiKey: JUP_KEY,
+      policy: { targetStablePct, maxSingleAssetPct, maxSwapHaircutBps },
+    })
+    const tp = audit.rebalancePlan.tranchePlan
     const proposal = await buildUnsignedSquadsRebalanceAndMemo({
       multisigPda,
       proposerPubkey,
       vaultIndex,
       canonicalMemoJson: audit.memoDigest,
+      compactMemoPipe: audit.memoCompactPipe,
       rebalanceDirective: {
         primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
         primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
-        recommendedTrimUsd: audit.rebalancePlan.recommendedTrimUsd,
+        recommendedTrimUsd: tp.tranche1Usd || audit.rebalancePlan.recommendedTrimUsd,
         usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
         nominalNavUsd: audit.totalUsd.value ?? 0,
         realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
+        trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
+        trancheNumber: 1,
+        totalTranches: tp.requiredTranches,
       },
       rpcUrl: rpc,
       jupiterApiKey: JUP_KEY,
@@ -70,6 +94,7 @@ server.tool(
           text: JSON.stringify(
             {
               auditVerdict: audit.overallVerdict,
+              policy: audit.policy,
               nominalNavUsd: audit.totalUsd,
               realizableExitNavUsd: audit.realizableExitNavUsd,
               liquidityHaircutBps: audit.liquidityHaircutBps,
@@ -88,7 +113,7 @@ server.tool(
 
 server.tool(
   'audit_solana_token',
-  'Run a zero-hallucination CoinGecko Analyst + Solana RPC Token-2022/xStocks + DEX-vault-excluded top-40 holders + 3-tier Jupiter Swap V2 exit-depth audit ($10K/$50K/$250K) on any Solana SPL mint.',
+  'Run a zero-hallucination CoinGecko Analyst + Solana RPC Token-2022/xStocks + on-chain CLMM/DLMM DEX-vault-excluded top-40 holders + 3-tier Jupiter Swap V2 exit-depth audit ($10K/$50K/$250K) on any Solana SPL mint.',
   {
     mint: z.string().describe('Solana SPL token mint address (base58)'),
   },

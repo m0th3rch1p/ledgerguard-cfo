@@ -10,10 +10,10 @@ const rpcUrl = process.env.SOLANA_RPC_URL || 'https://solana-rpc.publicnode.com'
 const devnetRpc = process.env.SOLANA_DEVNET_RPC_URL || 'https://api.devnet.solana.com'
 
 if (!cmd || cmd === '--help' || cmd === '-h') {
-  console.log(`LedgerGuard MCP CLI — Autonomous Squads v4 Multisig CFO & Treasury Auditor
+  console.log(`LedgerGuard CFO CLI — Autonomous Squads v4 Multisig Treasury & Exit-NAV Proposal MCP
 Usage:
   npm run cli -- treasury <SQUADS_MULTISIG_OR_VAULT_PUBKEY>
-  npm run cli -- squads-propose <MULTISIG_PDA> <PROPOSER_PUBKEY> [devnet|mainnet-beta]
+  npm run cli -- squads-propose <MULTISIG_PDA> <PROPOSER_PUBKEY> [mainnet-beta|devnet]
   npm run cli -- token <SOLANA_MINT>
   npm run cli -- draft-attest <PAYER_PUBKEY> "<MEMO_DIGEST>"
 
@@ -33,16 +33,36 @@ if (cmd === 'treasury') {
     console.error('Error: valid multisigPda and proposerPubkey required')
     process.exit(1)
   }
-  const cluster = arg3 === 'mainnet-beta' ? 'mainnet-beta' : 'devnet'
+  const cluster = arg3 === 'devnet' ? 'devnet' : 'mainnet-beta'
   const activeRpc = cluster === 'mainnet-beta' ? rpcUrl : devnetRpc
-  const audit = await auditSolanaTreasury({ wallet: arg1, proKey, rpcUrl: activeRpc, jupiterApiKey })
+  const audit = await auditSolanaTreasury({ wallet: arg1, proKey, rpcUrl, jupiterApiKey })
+  const tp = audit.rebalancePlan.tranchePlan
   const proposal = await buildUnsignedSquadsRebalanceAndMemo({
     multisigPda: arg1,
     proposerPubkey: arg2,
     canonicalMemoJson: audit.memoDigest,
+    compactMemoPipe: audit.memoCompactPipe,
+    rebalanceDirective: {
+      primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
+      primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
+      recommendedTrimUsd: tp.tranche1Usd || audit.rebalancePlan.recommendedTrimUsd,
+      usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
+      nominalNavUsd: audit.totalUsd.value ?? 0,
+      realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
+      trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
+      trancheNumber: 1,
+      totalTranches: tp.requiredTranches,
+    },
     rpcUrl: activeRpc,
+    jupiterApiKey,
   })
-  console.log(JSON.stringify({ auditVerdict: audit.overallVerdict, rebalancePlan: audit.rebalancePlan, proposal }, null, 2))
+  console.log(
+    JSON.stringify(
+      { auditVerdict: audit.overallVerdict, policy: audit.policy, rebalancePlan: audit.rebalancePlan, proposal },
+      null,
+      2,
+    ),
+  )
 } else if (cmd === 'token') {
   if (!arg1 || !isSolanaPubkey(arg1)) {
     console.error('Error: valid Solana token mint required')
@@ -55,7 +75,7 @@ if (cmd === 'treasury') {
     console.error('Error: payer pubkey and memo text required')
     process.exit(1)
   }
-  const tx = await draftUnsignedMemoAttestation({ payer: arg1, memo: arg2, cluster: 'devnet', rpcUrl: devnetRpc })
+  const tx = await draftUnsignedMemoAttestation({ payer: arg1, memo: arg2, cluster: 'mainnet-beta', rpcUrl })
   console.log(JSON.stringify(tx, null, 2))
 } else {
   console.error(`Unknown command: ${cmd}`)

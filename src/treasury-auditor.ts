@@ -50,10 +50,26 @@ export interface TokenRiskReport {
   auditedAt: string
 }
 
+export interface TreasuryPolicyGuardrails {
+  targetStablePct: number
+  maxSingleAssetPct: number
+  maxSwapHaircutBps: number
+  minRunwayDays: number
+}
+
+export const DEFAULT_TREASURY_POLICY: TreasuryPolicyGuardrails = {
+  targetStablePct: 30,
+  maxSingleAssetPct: 40,
+  maxSwapHaircutBps: 300,
+  minRunwayDays: 90,
+}
+
 export interface EnrichedHolding {
   mint: string
   symbol: string
   balance: number
+  balanceRaw: string | null
+  decimals: number | null
   adjustedBalance: number
   nominalValueUsd: number | null
   realizableExitUsd: number | null
@@ -98,6 +114,7 @@ export interface TreasuryAuditReport {
     scaledUiMultiplier: number
     adjustedBalance: number
   }>
+  policy: TreasuryPolicyGuardrails
   rebalancePlan: {
     required: boolean
     targetStablecoinPct: number
@@ -105,6 +122,17 @@ export interface TreasuryAuditReport {
     primaryTrimMint: string | null
     primaryTrimSymbol: string | null
     recommendedTrimUsd: number
+    recommendedTrimRawUnits: string | null
+    tranchePlan: {
+      strategy: 'SINGLE_ATOMIC_SWAP' | 'LIQUIDITY_BOUNDED_TWAP_TRANCHE' | 'NO_REBALANCE_NEEDED'
+      maxSwapHaircutBps: number
+      requiredTranches: number
+      tranche1Usd: number
+      tranche1RawUnits: string | null
+      estimatedFullTrimHaircutBps: number | null
+      estimatedTranche1ImpactBps: number | null
+      tranche1OutUsdc: number | null
+    }
   }
   holdings: EnrichedHolding[]
   riskyPositions: string[]
@@ -137,6 +165,87 @@ const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 const WSOL_MINT = 'So11111111111111111111111111111111111111112'
 const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 
+/** Known Solana DEX global PDA signer authorities (zero-data System-owned PDAs that own Raydium/Meteora/Kamino LP token vaults) */
+const KNOWN_DEX_VAULT_AUTHORITIES = new Set([
+  '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1', // Raydium AMM v4 Authority
+  'GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL', // Raydium CPMM Vault Authority
+  'HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC', // Meteora Pool Authority
+  '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM', // Binance Hot / Liquidity Custody (excluded via label if labeled, keep DEX-only below)
+  'FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM', // Meteora Dynamic Vault Authority
+  '6U91aKa8pmMxkJwBCfPTmUEfZi6dHe7DcFq2ALvB2tbB', // Raydium CLMM / LaunchLab Authority
+])
+
+/** Known Solana DEX / AMM / CLMM / DLMM program IDs used to cryptographically exclude LP token vaults from whale counts */
+const KNOWN_DEX_PROGRAMS = new Set([
+  'whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc', // Orca Whirlpool
+  'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK', // Raydium CLMM
+  'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C', // Raydium CPMM
+  '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8', // Raydium AMM v4
+  'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo', // Meteora DLMM
+  'Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB', // Meteora Pools
+  'cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG', // Meteora DAMM v2
+  'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA', // PumpSwap
+  '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', // Pump.fun bonding curve
+  '2wT8Yq49kHgDzXuPxZSaeLaH1qbmGXtEyPy64bL7aD3c', // Lifinity v2
+  'PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY', // Phoenix
+  'opnb2LAfJYbRMAHHvqjCwQxanZn7ReEHp1k81EohpZb', // OpenBook v2
+  '6LtLpnUFNByNXLyCoK9wA2MykKAmQNZKBdY8s47dehDc', // Kamino Liquidity
+  'KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD', // Kamino Lending Reserves
+  'SwaPpA9LAaLfeLi3a68M4DjnLqgtticKg6CnyNwgAC8', // SPL Token Swap
+  'DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh', // Jito/DFlow Liquidity
+  'TessVdML9pBGgG9yGks7o4HewRaXVAMuoVj4x83GLQH', // Tessera / RWA Pool
+  'HyaB3W9q6XdA5xwpU4XnSZV94htfmbmqJXZcEbRaJutt', // Invariant AMM
+  '9W959DqEETiGZocYWCQPaJ6sBmUzgfxXfqGeTEdp3aQP', // Orca Token Swap v2
+  'DSwpgjMvXhtGn6BsbqmacdBZyfLj6jSWf3HJpdJtmg6N', // Dexlab / Hybrid Pool
+])
+
+function resolvePolicy(partial?: Partial<TreasuryPolicyGuardrails>): TreasuryPolicyGuardrails {
+  return {
+    targetStablePct:
+      typeof partial?.targetStablePct === 'number' && partial.targetStablePct >= 5 && partial.targetStablePct <= 90
+        ? partial.targetStablePct
+        : DEFAULT_TREASURY_POLICY.targetStablePct,
+    maxSingleAssetPct:
+      typeof partial?.maxSingleAssetPct === 'number' && partial.maxSingleAssetPct >= 10 && partial.maxSingleAssetPct <= 95
+        ? partial.maxSingleAssetPct
+        : DEFAULT_TREASURY_POLICY.maxSingleAssetPct,
+    maxSwapHaircutBps:
+      typeof partial?.maxSwapHaircutBps === 'number' && partial.maxSwapHaircutBps >= 25 && partial.maxSwapHaircutBps <= 5000
+        ? Math.round(partial.maxSwapHaircutBps)
+        : DEFAULT_TREASURY_POLICY.maxSwapHaircutBps,
+    minRunwayDays:
+      typeof partial?.minRunwayDays === 'number' && partial.minRunwayDays >= 14 && partial.minRunwayDays <= 730
+        ? Math.round(partial.minRunwayDays)
+        : DEFAULT_TREASURY_POLICY.minRunwayDays,
+  }
+}
+
+function computeRawUnitsForUsdTrim(params: {
+  balance: number
+  balanceRaw: string | null
+  decimals: number | null
+  nominalValueUsd: number | null
+  trimUsd: number
+}): string | null {
+  if (params.trimUsd <= 0 || !params.nominalValueUsd || params.nominalValueUsd <= 0) return null
+  const ratio = Math.min(1, params.trimUsd / params.nominalValueUsd)
+  const ratioBps = BigInt(Math.max(1, Math.min(10000, Math.round(ratio * 10000))))
+  if (params.balanceRaw && /^\d+$/.test(params.balanceRaw) && params.balanceRaw !== '0') {
+    const scaled = (BigInt(params.balanceRaw) * ratioBps) / 10000n
+    return (scaled > 0n ? scaled : 1n).toString()
+  }
+  const dec = params.decimals ?? 6
+  if (params.balance > 0) {
+    const trimTokens = params.balance * ratio
+    const fixed = trimTokens.toFixed(Math.min(dec, 9))
+    const [intPart, fracPart = ''] = fixed.split('.')
+    const padded = fracPart.padEnd(dec, '0').slice(0, dec)
+    const combined = `${intPart}${padded}`.replace(/^0+/, '') || '1'
+    return combined
+  }
+  return null
+}
+
 function asNum(v: unknown): number | null {
   if (v === null || v === undefined || v === '') return null
   const n = Number(v)
@@ -156,13 +265,14 @@ export function isSolanaPubkey(addr: string): boolean {
   return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr.trim())
 }
 
-async function fetchJson(url: string, init?: RequestInit): Promise<any | null> {
+async function fetchJson(url: string, init?: RequestInit, timeoutMs = 4500): Promise<any | null> {
   try {
     const res = await fetch(url, {
       ...init,
+      signal: init?.signal ?? AbortSignal.timeout(timeoutMs),
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'LedgerGuard-MCP/2.0',
+        'User-Agent': 'LedgerGuard-CFO/2.2',
         ...(init?.headers || {}),
       },
     })
@@ -177,22 +287,146 @@ async function cgGet(
   proKey: string,
   proPath: string,
   fallbackUrl?: string,
+  cacheTtlSec = 45,
 ): Promise<{ data: any | null; source: string; livePro: boolean }> {
+  const cfCache: Cache | null =
+    typeof caches !== 'undefined' && (caches as any)?.default ? ((caches as any).default as Cache) : null
+  const cacheKeyUrl = `https://cg-edge-cache.ledgerguard.internal${proPath}${proKey ? '#pro' : '#pub'}`
+  if (cfCache && cacheTtlSec > 0) {
+    try {
+      const hit = await cfCache.match(new Request(cacheKeyUrl))
+      if (hit) {
+        const cached = (await hit.json()) as { data: any; source: string; livePro: boolean }
+        if (cached && cached.data !== null) return cached
+      }
+    } catch {
+      // cache miss or non-CF runtime
+    }
+  }
+
+  let result: { data: any | null; source: string; livePro: boolean } = {
+    data: null,
+    source: proPath.split('?')[0],
+    livePro: false,
+  }
+
   if (proKey) {
     const data = await fetchJson(`https://pro-api.coingecko.com/api/v3${proPath}`, {
       headers: { 'x-cg-pro-api-key': proKey },
     })
     if (data !== null) {
-      return { data, source: `pro-api.coingecko.com/api/v3${proPath.split('?')[0]}`, livePro: true }
+      result = { data, source: `pro-api.coingecko.com/api/v3${proPath.split('?')[0]}`, livePro: true }
     }
   }
-  if (fallbackUrl) {
+  if (result.data === null && fallbackUrl) {
     const data = await fetchJson(fallbackUrl)
     if (data !== null) {
-      return { data, source: fallbackUrl.replace(/^https?:\/\//, '').split('?')[0], livePro: false }
+      result = { data, source: fallbackUrl.replace(/^https?:\/\//, '').split('?')[0], livePro: false }
     }
   }
-  return { data: null, source: proPath.split('?')[0], livePro: false }
+
+  if (cfCache && cacheTtlSec > 0 && result.data !== null) {
+    try {
+      await cfCache.put(
+        new Request(cacheKeyUrl),
+        new Response(JSON.stringify(result), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${cacheTtlSec}` },
+        }),
+      )
+    } catch {
+      // best-effort edge caching
+    }
+  }
+
+  return result
+}
+
+/**
+ * Cryptographically identifies DEX LP token vaults among CoinGecko `/top_holders` accounts:
+ * CoinGecko `/pools` returns Pool State PDAs whereas `/top_holders` returns SPL Token Accounts.
+ * Two batched `getMultipleAccounts` RPC calls resolve each token account's owner and verify whether
+ * that owner is a known pool PDA or owned by Orca/Raydium/Meteora/PumpSwap/Kamino DEX programs.
+ */
+async function identifyDexPoolVaultHolders(
+  holderAddrs: string[],
+  poolAddresses: Set<string>,
+  rpcUrl: string,
+): Promise<Set<string>> {
+  const excluded = new Set<string>()
+  const validAddrs = holderAddrs.filter((a) => isSolanaPubkey(a)).slice(0, 12)
+  if (validAddrs.length === 0) return excluded
+
+  const candidates = Array.from(
+    new Set([rpcUrl, 'https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'].filter(Boolean)),
+  )
+
+  const getAcct = async (addr: string, encoding: 'jsonParsed' | 'base64') => {
+    for (const ep of candidates) {
+      const res = await fetchJson(
+        ep,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getAccountInfo',
+            params: [
+              addr,
+              encoding === 'base64'
+                ? { encoding: 'base64', dataSlice: { offset: 0, length: 0 }, commitment: 'confirmed' }
+                : { encoding: 'jsonParsed', commitment: 'confirmed' },
+            ],
+          }),
+        },
+        3500,
+      )
+      if (res && 'result' in res) return res.result?.value ?? null
+    }
+    return null
+  }
+
+  const vals = await Promise.all(validAddrs.map((a) => getAcct(a, 'jsonParsed')))
+  const ownerToHolders = new Map<string, string[]>()
+
+  for (let i = 0; i < validAddrs.length; i++) {
+    const holder = validAddrs[i]
+    const v = vals[i]
+    if (poolAddresses.has(holder) || KNOWN_DEX_VAULT_AUTHORITIES.has(holder)) {
+      excluded.add(holder)
+      continue
+    }
+    const directProg = String(v?.owner || '')
+    if (KNOWN_DEX_PROGRAMS.has(directProg)) {
+      excluded.add(holder)
+      continue
+    }
+    const tokenOwner = v?.data?.parsed?.info?.owner
+    if (typeof tokenOwner === 'string' && isSolanaPubkey(tokenOwner)) {
+      if (poolAddresses.has(tokenOwner) || KNOWN_DEX_VAULT_AUTHORITIES.has(tokenOwner)) {
+        excluded.add(holder)
+      } else {
+        const list = ownerToHolders.get(tokenOwner) || []
+        list.push(holder)
+        ownerToHolders.set(tokenOwner, list)
+      }
+    }
+  }
+
+  const uniqueOwners = Array.from(ownerToHolders.keys()).slice(0, 10)
+  if (uniqueOwners.length > 0) {
+    const ownerVals = await Promise.all(uniqueOwners.map((o) => getAcct(o, 'base64')))
+    for (let i = 0; i < uniqueOwners.length; i++) {
+      const progOwner = String(ownerVals[i]?.owner || '')
+      if (KNOWN_DEX_PROGRAMS.has(progOwner)) {
+        for (const h of ownerToHolders.get(uniqueOwners[i]) || []) {
+          excluded.add(h)
+        }
+      }
+    }
+  }
+
+  return excluded
 }
 
 /**
@@ -388,10 +622,13 @@ export async function simulateExitDepth(params: {
 export function scoreTreasuryDeterministically(params: {
   wallet: string
   squads?: ResolvedSquadsInfo
+  policy?: Partial<TreasuryPolicyGuardrails>
   holdings: Array<{
     mint: string
     symbol: string
     balance: number
+    balanceRaw?: string | null
+    decimals?: number | null
     adjustedBalance?: number
     valueUsd: number | null
     realizableExitUsd?: number | null
@@ -410,6 +647,7 @@ export function scoreTreasuryDeterministically(params: {
   nowIso?: string
 }): TreasuryAuditReport {
   const now = params.nowIso || new Date().toISOString()
+  const policy = resolvePolicy(params.policy)
   const squads: ResolvedSquadsInfo = params.squads || {
     isSquadsMultisig: false,
     inputAddress: params.wallet,
@@ -451,9 +689,9 @@ export function scoreTreasuryDeterministically(params: {
 
       if (isStablecoin && nom) stableUsd += nom
       if (sharePct !== null && sharePct > maxShare) maxShare = sharePct
-      if (!isStablecoin && sharePct !== null && sharePct > 40) {
+      if (!isStablecoin && sharePct !== null && sharePct > policy.maxSingleAssetPct) {
         riskyPositions.push(
-          `${h.symbol} accounts for ${sharePct.toFixed(1)}% of vault NAV (single-asset concentration >40%)`,
+          `${h.symbol} accounts for ${sharePct.toFixed(1)}% of vault NAV (single-asset concentration >${policy.maxSingleAssetPct}%)`,
         )
       }
       if (!isStablecoin && h.freezeAuthority) {
@@ -478,6 +716,8 @@ export function scoreTreasuryDeterministically(params: {
         mint: h.mint,
         symbol: h.symbol,
         balance: h.balance,
+        balanceRaw: h.balanceRaw ?? null,
+        decimals: h.decimals ?? null,
         adjustedBalance: h.adjustedBalance ?? h.balance,
         nominalValueUsd: nom,
         realizableExitUsd: exitUsd !== null ? Math.round(exitUsd * 100) / 100 : null,
@@ -504,51 +744,114 @@ export function scoreTreasuryDeterministically(params: {
   const runwayDays = dailyBurn !== null && dailyBurn > 0 ? Math.round((stableUsd / dailyBurn) * 10) / 10 : null
 
   const recommendations: string[] = []
-  if (stableRatio !== null && stableRatio < 25) {
+  if (stableRatio !== null && stableRatio < policy.targetStablePct) {
     recommendations.push(
-      `Treasury runway alert: only ${stableRatio.toFixed(1)}% in USD stablecoins ($${Math.round(stableUsd).toLocaleString()}). Propose Squads v4 rebalance into >=30% USDC.`,
+      `Treasury runway alert: only ${stableRatio.toFixed(1)}% in USD stablecoins ($${Math.round(stableUsd).toLocaleString()}). Propose Squads v4 rebalance into >=${policy.targetStablePct}% USDC.`,
     )
-    memoFlags.push(`STABLE<25%`)
+    memoFlags.push(`STABLE<${policy.targetStablePct}%`)
   }
-  if (maxShare > 40 && enriched[0] && !enriched[0].isStablecoin) {
+  if (maxShare > policy.maxSingleAssetPct && enriched[0] && !enriched[0].isStablecoin) {
     recommendations.push(
-      `Cap ${enriched[0].symbol} below 40% via staged Squads v4 + Jupiter Swap V2 rebalance proposal.`,
+      `Cap ${enriched[0].symbol} below ${policy.maxSingleAssetPct}% via liquidity-bounded Squads v4 + Jupiter Swap V2 proposal.`,
     )
-    memoFlags.push(`CONC>40%`)
+    memoFlags.push(`CONC>${policy.maxSingleAssetPct}%`)
   }
   if (freezeActiveCount > 0) memoFlags.push(`FREEZE_AUTH:${freezeActiveCount}`)
   if (xStocksPositions.length > 0) memoFlags.push(`XSTOCK_DRIP:${xStocksPositions.length}`)
-  if (runwayDays !== null && runwayDays < 90) {
-    recommendations.push(`Stablecoin runway is ${runwayDays} days at current $${dailyBurn}/day 30d burn rate.`)
-    memoFlags.push(`RUNWAY<90D`)
-  }
-  if (recommendations.length === 0) {
-    recommendations.push('Vault reserves, liquidity haircut, and diversification sit within institutional guardrails.')
+  if (runwayDays !== null && runwayDays < policy.minRunwayDays) {
+    recommendations.push(`Stablecoin runway is ${runwayDays} days at current $${dailyBurn}/day 30d burn rate (policy floor: ${policy.minRunwayDays}d).`)
+    memoFlags.push(`RUNWAY<${policy.minRunwayDays}D`)
   }
 
   let overallVerdict: TreasuryAuditReport['overallVerdict'] = 'HEALTHY'
-  if ((stableRatio !== null && stableRatio < 15) || (maxShare > 75 && enriched[0] && !enriched[0].isStablecoin)) {
+  if ((stableRatio !== null && stableRatio < Math.min(15, policy.targetStablePct / 2)) || (maxShare > 75 && enriched[0] && !enriched[0].isStablecoin)) {
     overallVerdict = squads.isSquadsMultisig ? 'REBALANCE_REQUIRED' : 'CRITICAL'
-  } else if ((stableRatio !== null && stableRatio < 30) || riskyPositions.length > 0 || haircutBps > 500) {
+  } else if ((stableRatio !== null && stableRatio < policy.targetStablePct) || riskyPositions.length > 0 || haircutBps > policy.maxSwapHaircutBps) {
     overallVerdict = 'CONCENTRATED'
   }
 
-  // Rebalance action plan targeting >=30% USDC reserve
-  const targetStablePct = 30
+  // Rebalance action plan targeting policy.targetStablePct USDC reserve + liquidity-bounded TWAP tranche sizing!
+  const targetStablePct = policy.targetStablePct
   const usdcDeficitUsd =
     stableRatio !== null && stableRatio < targetStablePct
       ? Math.max(0, Math.round((nominalTotal * (targetStablePct / 100) - stableUsd) * 100) / 100)
       : 0
   const topVolatile = enriched.find((h) => !h.isStablecoin && (h.nominalValueUsd ?? 0) > 0) || null
+  const recommendedTrimUsd = topVolatile
+    ? Math.round(
+        Math.min(
+          usdcDeficitUsd || Math.round((topVolatile.nominalValueUsd ?? 0) * 0.25),
+          topVolatile.nominalValueUsd ?? 0,
+        ) * 100,
+      ) / 100
+    : 0
+  const recommendedTrimRawUnits = topVolatile
+    ? computeRawUnitsForUsdTrim({
+        balance: topVolatile.balance,
+        balanceRaw: topVolatile.balanceRaw,
+        decimals: topVolatile.decimals,
+        nominalValueUsd: topVolatile.nominalValueUsd,
+        trimUsd: recommendedTrimUsd,
+      })
+    : null
+
+  const required = usdcDeficitUsd > 0 || overallVerdict === 'CRITICAL' || overallVerdict === 'REBALANCE_REQUIRED'
+  const topHaircutBps =
+    topVolatile && topVolatile.haircutPct !== null ? Math.round(topVolatile.haircutPct * 100) : haircutBps
+  const trimFractionOfBag =
+    topVolatile && (topVolatile.nominalValueUsd ?? 0) > 0
+      ? Math.min(1, recommendedTrimUsd / (topVolatile.nominalValueUsd ?? 1))
+      : 1
+  const estFullTrimHaircutBps =
+    required && recommendedTrimUsd > 0 ? Math.max(1, Math.round(topHaircutBps * trimFractionOfBag)) : null
+
+  let strategy: TreasuryAuditReport['rebalancePlan']['tranchePlan']['strategy'] = 'NO_REBALANCE_NEEDED'
+  let requiredTranches = 0
+  let tranche1Usd = 0
+  let tranche1RawUnits: string | null = null
+
+  if (required && recommendedTrimUsd > 0) {
+    if (estFullTrimHaircutBps !== null && estFullTrimHaircutBps > policy.maxSwapHaircutBps) {
+      strategy = 'LIQUIDITY_BOUNDED_TWAP_TRANCHE'
+      requiredTranches = Math.max(2, Math.min(20, Math.ceil(estFullTrimHaircutBps / policy.maxSwapHaircutBps)))
+      tranche1Usd = Math.round((recommendedTrimUsd / requiredTranches) * 100) / 100
+      if (recommendedTrimRawUnits && /^\d+$/.test(recommendedTrimRawUnits)) {
+        const div = BigInt(recommendedTrimRawUnits) / BigInt(requiredTranches)
+        tranche1RawUnits = (div > 0n ? div : 1n).toString()
+      }
+      recommendations.push(
+        `Liquidity guardrail triggered: full $${recommendedTrimUsd.toLocaleString()} ${topVolatile?.symbol || 'SPL'} trim estimates ~${estFullTrimHaircutBps} bps impact (> ${policy.maxSwapHaircutBps} bps cap). Sizing Proposal #1 to Tranche 1 of ${requiredTranches} ($${tranche1Usd.toLocaleString()}).`,
+      )
+    } else {
+      strategy = 'SINGLE_ATOMIC_SWAP'
+      requiredTranches = 1
+      tranche1Usd = recommendedTrimUsd
+      tranche1RawUnits = recommendedTrimRawUnits
+    }
+  }
+
+  if (recommendations.length === 0) {
+    recommendations.push('Vault reserves, liquidity haircut, and diversification sit within institutional guardrails.')
+  }
+
   const rebalancePlan: TreasuryAuditReport['rebalancePlan'] = {
-    required: usdcDeficitUsd > 0 || overallVerdict === 'CRITICAL' || overallVerdict === 'REBALANCE_REQUIRED',
+    required,
     targetStablecoinPct: targetStablePct,
     usdcDeficitUsd,
     primaryTrimMint: topVolatile?.mint ?? null,
     primaryTrimSymbol: topVolatile?.symbol ?? null,
-    recommendedTrimUsd: topVolatile
-      ? Math.min(usdcDeficitUsd || Math.round((topVolatile.nominalValueUsd ?? 0) * 0.25), topVolatile.nominalValueUsd ?? 0)
-      : 0,
+    recommendedTrimUsd,
+    recommendedTrimRawUnits,
+    tranchePlan: {
+      strategy,
+      maxSwapHaircutBps: policy.maxSwapHaircutBps,
+      requiredTranches,
+      tranche1Usd,
+      tranche1RawUnits,
+      estimatedFullTrimHaircutBps: estFullTrimHaircutBps,
+      estimatedTranche1ImpactBps: null,
+      tranche1OutUsdc: null,
+    },
   }
 
   const nextSqdsTx = squads.transactionIndex ? String(Number(squads.transactionIndex) + 1) : '0'
@@ -609,6 +912,7 @@ export function scoreTreasuryDeterministically(params: {
       note: 'SPL token transfers via CoinGecko Dec 1 /transfers (paired 30d window); native SOL tx activity sampled via Solana RPC.',
     },
     xStocksPositions,
+    policy,
     rebalancePlan,
     holdings: enriched.slice(0, 20),
     riskyPositions,
@@ -658,7 +962,7 @@ export async function auditSolanaToken(params: {
   const symbol = String(tokAttr.symbol || infoAttr.symbol || 'UNKNOWN').toUpperCase()
   const name = String(tokAttr.name || infoAttr.name || 'Unknown Solana Token')
 
-  // Cross-filter DEX pool reserve addresses out of /top_holders so LP vaults aren't flagged as whales
+  // Cross-filter DEX pool reserve addresses AND actual CLMM/DLMM/Whirlpool SPL token vaults via Solana RPC!
   const poolAddresses = new Set<string>()
   for (const p of poolsList) {
     if (typeof p?.attributes?.address === 'string') poolAddresses.add(p.attributes.address)
@@ -669,6 +973,15 @@ export async function auditSolanaToken(params: {
   const rawHolders: any[] = Array.isArray(holdersRes.data?.data?.attributes?.holders)
     ? holdersRes.data.data.attributes.holders
     : []
+  const rpcExcludedVaults =
+    rawHolders.length > 0
+      ? await identifyDexPoolVaultHolders(
+          rawHolders.slice(0, 15).map((h: any) => String(h?.address || '')),
+          poolAddresses,
+          rpcUrl,
+        )
+      : new Set<string>()
+
   if (rawHolders.length > 0) {
     const nonLp = []
     for (const h of rawHolders) {
@@ -676,6 +989,7 @@ export async function auditSolanaToken(params: {
       const lbl = String(h?.label || '').toLowerCase()
       const isPoolVault =
         poolAddresses.has(addr) ||
+        rpcExcludedVaults.has(addr) ||
         /raydium|orca|meteora|whirlpool|pump\.fun|liquidity|pool|vault|authority|amm/i.test(lbl)
       if (isPoolVault) {
         poolVaultsExcludedCount++
@@ -728,8 +1042,14 @@ export async function auditSolanaToken(params: {
     riskScore += 30
   }
   if (!isStable && top10 !== null && top10 > 50) {
-    flags.push(`High non-LP whale concentration: top 10 hold ${top10.toFixed(1)}%`)
-    riskScore += 25
+    if (isRegulatedXStock && liquidityUsd !== null && liquidityUsd >= 1_000_000) {
+      flags.push(
+        `Regulated RWA omnibus/custodian holdings: top 10 non-LP hold ${top10.toFixed(1)}% (${poolVaultsExcludedCount} DEX vaults excluded; deep $${(liquidityUsd / 1e6).toFixed(2)}M liquidity)`,
+      )
+    } else {
+      flags.push(`High non-LP whale concentration: top 10 hold ${top10.toFixed(1)}%`)
+      riskScore += isRegulatedXStock ? 15 : 25
+    }
   }
   const trap50k = exitDepth.find((d) => d.orderUsd === 50_000 && d.verdict === 'ILLIQUID_TRAP')
   if (trap50k) {
@@ -798,6 +1118,7 @@ export async function auditSolanaTreasury(params: {
   proKey?: string
   rpcUrl?: string
   jupiterApiKey?: string
+  policy?: Partial<TreasuryPolicyGuardrails>
 }): Promise<TreasuryAuditReport> {
   const key = (params.proKey || '').trim()
   const rpcUrl = params.rpcUrl || 'https://solana-rpc.publicnode.com'
@@ -1058,6 +1379,8 @@ export async function auditSolanaTreasury(params: {
       mint: h.mint,
       symbol: h.symbol,
       balance: h.balance,
+      balanceRaw: h.balanceRaw,
+      decimals: h.decimals,
       adjustedBalance: mult ? h.balance * mult : h.balance,
       valueUsd: h.valueUsd,
       realizableExitUsd: extra?.realizableExitUsd ?? h.valueUsd,
@@ -1069,9 +1392,10 @@ export async function auditSolanaTreasury(params: {
     }
   })
 
-  return scoreTreasuryDeterministically({
+  const report = scoreTreasuryDeterministically({
     wallet: targetVault,
     squads,
+    policy: params.policy,
     holdings: enrichedInputs,
     realizedPnlUsd,
     unrealizedPnlUsd,
@@ -1087,4 +1411,31 @@ export async function auditSolanaTreasury(params: {
     mode: balRes.livePro ? 'analyst_live' : 'demo_fallback',
     endpointsUsed,
   })
+
+  // Live Jupiter Swap V2 verification on Tranche 1 when liquidity-bounded tranche sizing triggers!
+  const tp = report.rebalancePlan.tranchePlan
+  if (
+    report.rebalancePlan.required &&
+    report.rebalancePlan.primaryTrimMint &&
+    tp.tranche1RawUnits &&
+    /^\d+$/.test(tp.tranche1RawUnits) &&
+    tp.tranche1RawUnits !== '0'
+  ) {
+    const t1Quote = await quoteJupiterSwapV2ToUsdc({
+      inputMint: report.rebalancePlan.primaryTrimMint,
+      rawUnits: BigInt(tp.tranche1RawUnits),
+      jupiterApiKey: params.jupiterApiKey,
+    })
+    if (t1Quote) {
+      tp.tranche1OutUsdc = t1Quote.outUsdc
+      tp.estimatedTranche1ImpactBps =
+        t1Quote.priceImpactPct !== null
+          ? Math.round(t1Quote.priceImpactPct * 100)
+          : tp.tranche1Usd > 0
+            ? Math.max(0, Math.round(((tp.tranche1Usd - t1Quote.outUsdc) / tp.tranche1Usd) * 10000))
+            : null
+    }
+  }
+
+  return report
 }

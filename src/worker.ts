@@ -1,4 +1,4 @@
-import { auditSolanaToken, auditSolanaTreasury, isSolanaPubkey } from './treasury-auditor.ts'
+import { auditSolanaToken, auditSolanaTreasury, isSolanaPubkey, type TreasuryPolicyGuardrails } from './treasury-auditor.ts'
 import { buildUnsignedSquadsRebalanceAndMemo } from './squads-proposal.ts'
 import { draftUnsignedMemoAttestation } from './solana-attest.ts'
 import { renderTokenCardSvg, renderTreasuryCardSvg } from './card-svg.ts'
@@ -41,15 +41,45 @@ function jsonRes(data: unknown, status = 200, cacheSec = 15, extraHeaders: Recor
   })
 }
 
+function parsePolicyFromSearch(sp: URLSearchParams): Partial<TreasuryPolicyGuardrails> {
+  const num = (k: string) => {
+    const v = sp.get(k)
+    if (!v) return undefined
+    const n = Number(v)
+    return Number.isFinite(n) ? n : undefined
+  }
+  return {
+    targetStablePct: num('targetStablePct'),
+    maxSingleAssetPct: num('maxSingleAssetPct'),
+    maxSwapHaircutBps: num('maxSwapHaircutBps'),
+    minRunwayDays: num('minRunwayDays'),
+  }
+}
+
+function parsePolicyFromObject(obj: Record<string, any> | null | undefined): Partial<TreasuryPolicyGuardrails> {
+  if (!obj || typeof obj !== 'object') return {}
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+  return {
+    targetStablePct: num(obj.targetStablePct),
+    maxSingleAssetPct: num(obj.maxSingleAssetPct),
+    maxSwapHaircutBps: num(obj.maxSwapHaircutBps),
+    minRunwayDays: num(obj.minRunwayDays),
+  }
+}
+
 const MCP_TOOLS = [
   {
     name: 'audit_squads_treasury',
     description:
-      'Audit a Squads v4 Multisig PDA (automatically resolves Vault 0 PDA, threshold, members & txIndex) or Solana DAO/SME treasury using CoinGecko Dec 1 Wallets API (/balances, /pnl, paired 30d /transfers burn & runway with depleted-mint pricing), Token-2022 xStocks ScaledUiAmountConfig multipliers, and live Jupiter Swap V2 exit-NAV haircuts.',
+      'Audit a Squads v4 Multisig PDA (automatically resolves Vault 0 PDA, threshold, members & txIndex) or Solana DAO/SME treasury using CoinGecko Dec 1 Wallets API (/balances, /pnl, 30d /transfers burn & runway), Token-2022 xStocks ScaledUiAmountConfig multipliers, live Jupiter Swap V2 exit-NAV haircuts, and liquidity-bounded policy tranche sizing.',
     inputSchema: {
       type: 'object',
       properties: {
         wallet: { type: 'string', description: 'Base58 Squads v4 Multisig PDA or Solana Vault/Wallet address' },
+        targetStablePct: { type: 'number', description: 'Policy target USDC reserve % (default 30)' },
+        maxSingleAssetPct: { type: 'number', description: 'Max single volatile asset concentration % (default 40)' },
+        maxSwapHaircutBps: { type: 'number', description: 'Max swap price impact in bps before TWAP chunking (default 300)' },
+        minRunwayDays: { type: 'number', description: 'Minimum stablecoin runway days (default 90)' },
       },
       required: ['wallet'],
     },
@@ -57,7 +87,7 @@ const MCP_TOOLS = [
   {
     name: 'build_squads_rebalance_proposal',
     description:
-      'Build an atomic unsigned Solana v0 VersionedTransaction combining Squads v4 vaultTransactionCreate (wrapping compact Jupiter Swap V2 direct-route swap or Vault-0-signed rebalance execution directive) + proposalCreate + canonical <=566-byte SHA-256 SPL Memo v2 verdict stamp.',
+      'Build an atomic unsigned Solana v0 VersionedTransaction combining Squads v4 vaultTransactionCreate (packing ALT-resolved Jupiter Swap V2 direct-route swap when <=1232B, or Vault-0-signed rebalance directive) + proposalCreate + canonical <=566-byte SHA-256 SPL Memo v2 verdict stamp, sized to liquidity-bounded Tranche 1.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -65,6 +95,9 @@ const MCP_TOOLS = [
         proposerPubkey: { type: 'string', description: 'Base58 multisig proposer wallet pubkey' },
         vaultIndex: { type: 'integer', default: 0, minimum: 0 },
         cluster: { type: 'string', enum: ['mainnet-beta', 'devnet'], default: 'mainnet-beta' },
+        targetStablePct: { type: 'number', description: 'Policy target USDC reserve % (default 30)' },
+        maxSingleAssetPct: { type: 'number', description: 'Max single volatile asset concentration % (default 40)' },
+        maxSwapHaircutBps: { type: 'number', description: 'Max swap price impact in bps before TWAP chunking (default 300)' },
       },
       required: ['multisigPda', 'proposerPubkey'],
     },
@@ -72,7 +105,7 @@ const MCP_TOOLS = [
   {
     name: 'audit_solana_token',
     description:
-      'Run a zero-hallucination CoinGecko Analyst + Solana RPC Token-2022/xStocks + DEX-vault-excluded top-40 holders + 3-tier Jupiter Swap V2 exit-depth audit ($10K/$50K/$250K) on any Solana SPL token mint.',
+      'Run a zero-hallucination CoinGecko Analyst + Solana RPC Token-2022/xStocks + on-chain CLMM/DLMM DEX-vault-excluded top-40 holders + 3-tier Jupiter Swap V2 exit-depth audit ($10K/$50K/$250K) on any Solana SPL token mint.',
     inputSchema: {
       type: 'object',
       properties: { mint: { type: 'string', description: 'Base58 Solana SPL mint address' } },
@@ -113,86 +146,218 @@ function renderHtml(origin: string, mode: string): string {
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>LedgerGuard CFO — Autonomous Squads v4 Multisig Treasury &amp; Exit-NAV Proposal MCP</title>
+<title>LedgerGuard CFO — Squads v4 Multisig Treasury &amp; Exit-NAV Proposal MCP</title>
 <style>
-  body{margin:0;background:#080b12;color:#e2e8f0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;line-height:1.5}
-  .wrap{max-width:1020px;margin:0 auto;padding:28px 18px 60px}
-  .badge{display:inline-block;background:#172554;color:#93c5fd;border:1px solid #3b82f6;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:700}
-  h1{font-size:34px;margin:10px 0 6px;color:#fff;letter-spacing:-0.02em}
-  .sub{color:#94a3b8;max-width:820px}
-  .card{background:#101624;border:1px solid #1e293b;border-radius:14px;padding:18px;margin-top:18px}
-  .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
-  input,select{flex:1;min-width:210px;background:#070a11;border:1px solid #334155;color:#fff;padding:11px 14px;border-radius:10px;font-size:14px}
-  button{background:#10b981;color:#052e16;border:none;border-radius:10px;padding:11px 18px;font-weight:800;cursor:pointer;font-size:14px}
-  button.sec{background:#4f46e5;color:#fff}
-  button.warn{background:#f59e0b;color:#451a03}
-  button.chip{background:#1e293b;color:#cbd5e1;padding:6px 12px;font-size:12px;border-radius:999px}
-  .out-grid{display:grid;grid-template-columns:1fr;gap:16px;margin-top:12px}
-  @media(min-width:860px){.out-grid{grid-template-columns:360px 1fr}}
-  .svg-box{background:#060911;border:1px solid #1e293b;border-radius:14px;padding:8px;display:flex;align-items:center;justify-content:center}
-  .svg-box img{width:100%;height:auto;border-radius:10px;display:block}
-  pre{background:#060911;border:1px solid #1e293b;border-radius:12px;padding:14px;overflow:auto;font-size:12px;max-height:460px;color:#a7f3d0;margin:0}
-  a{color:#38bdf8}
-  .foot{margin-top:24px;color:#94a3b8;font-size:12.5px}
+  :root{
+    --bg:#090B10;
+    --surface:#0F131C;
+    --surface-2:#141925;
+    --border:#1E2636;
+    --border-hi:#2F3C54;
+    --text:#F1F5F9;
+    --muted:#8B98B0;
+    --subtle:#5B677E;
+    --emerald:#10B981;
+    --amber:#F59E0B;
+    --rose:#F43F5E;
+    --blue:#3B82F6;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+    --sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.5;-webkit-font-smoothing:antialiased}
+  .topbar{border-bottom:1px solid var(--border);background:rgba(9,11,16,0.92);backdrop-filter:blur(8px);position:sticky;top:0;z-index:20}
+  .topbar-in{max-width:1120px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .brand-mark{display:flex;align-items:center;gap:10px}
+  .brand-dot{width:8px;height:8px;border-radius:50%;background:var(--emerald);box-shadow:0 0 0 4px rgba(16,185,129,0.16)}
+  .brand-name{font-size:15px;font-weight:800;letter-spacing:-0.01em;color:#FFF}
+  .brand-tag{font-family:var(--mono);font-size:11px;color:var(--muted);padding:3px 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface)}
+  .nav-links{display:flex;gap:14px;font-size:12px;font-family:var(--mono)}
+  .nav-links a{color:var(--muted);text-decoration:none}
+  .nav-links a:hover{color:#FFF}
+
+  .wrap{max-width:1120px;margin:0 auto;padding:28px 20px 64px}
+  .hero{padding-bottom:24px;border-bottom:1px solid var(--border)}
+  .kicker{font-family:var(--mono);font-size:11.5px;color:#93C5FD;letter-spacing:0.06em;text-transform:uppercase;font-weight:700}
+  h1{font-size:clamp(26px,3.6vw,36px);line-height:1.12;margin:8px 0 10px;letter-spacing:-0.025em;color:#FFF}
+  .lead{color:var(--muted);max-width:820px;font-size:14.5px;margin:0}
+  .lead code{color:#CBD5E1;font-family:var(--mono);font-size:12.5px;background:var(--surface-2);padding:1px 5px;border-radius:4px}
+
+  .grid-2{display:grid;grid-template-columns:1fr;gap:16px;margin-top:20px}
+  @media(min-width:900px){.grid-2{grid-template-columns:minmax(0,1.4fr) minmax(0,0.9fr)}}
+
+  .panel{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px;min-width:0}
+  .panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+  .panel-title{font-size:12px;font-family:var(--mono);text-transform:uppercase;letter-spacing:0.05em;color:#CBD5E1;font-weight:700}
+  .tabs{display:flex;gap:6px;border-bottom:1px solid var(--border);padding-bottom:10px;margin-bottom:14px;flex-wrap:wrap}
+  .tab{background:transparent;color:var(--muted);border:1px solid transparent;border-radius:6px;padding:6px 10px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}
+  .tab.active{background:var(--surface-2);color:#FFF;border-color:var(--border-hi)}
+  .tab:hover:not(.active){color:#E2E8F0}
+
+  .field-row{display:flex;gap:8px;flex-wrap:wrap}
+  input,select{flex:1;min-width:190px;background:#07090D;border:1px solid var(--border-hi);color:#FFF;padding:9px 12px;border-radius:6px;font-size:13px;font-family:var(--mono)}
+  input:focus,select:focus{outline:none;border-color:var(--blue)}
+  .btn{background:#F8FAFC;color:#090B10;border:none;border-radius:6px;padding:9px 16px;font-weight:800;font-size:13px;cursor:pointer;white-space:nowrap}
+  .btn:hover{background:#E2E8F0}
+  .btn-primary{background:var(--emerald);color:#04241A}
+  .btn-primary:hover{background:#34D399}
+  .btn-amber{background:var(--amber);color:#2A1502}
+  .btn-amber:hover{background:#FBBF24}
+
+  .presets{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+  .preset{background:#0B0F17;color:var(--muted);border:1px solid var(--border);border-radius:5px;padding:4px 9px;font-size:11.5px;font-family:var(--mono);cursor:pointer}
+  .preset:hover{border-color:var(--border-hi);color:#FFF}
+
+  .policy-bar{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border)}
+  .policy-cell label{display:block;font-family:var(--mono);font-size:10.5px;color:var(--subtle);text-transform:uppercase;margin-bottom:4px}
+  .policy-cell input{min-width:0;width:100%;padding:6px 8px;font-size:12px}
+
+  .kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
+  .kpi{background:#0A0D14;border:1px solid var(--border);border-radius:8px;padding:10px 12px}
+  .kpi .k{font-family:var(--mono);font-size:10px;color:var(--subtle);text-transform:uppercase;letter-spacing:0.05em}
+  .kpi .v{font-family:var(--mono);font-size:18px;font-weight:800;color:#FFF;margin-top:3px}
+  .kpi .s{font-size:11px;color:var(--muted);margin-top:2px}
+  .v-good{color:var(--emerald) !important}
+  .v-warn{color:var(--amber) !important}
+  .v-bad{color:var(--rose) !important}
+
+  .out-split{display:grid;grid-template-columns:1fr;gap:16px;margin-top:16px}
+  @media(min-width:900px){.out-split{grid-template-columns:360px 1fr}}
+  .svg-frame{background:#06080C;border:1px solid var(--border);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}
+  .svg-frame img{width:100%;height:auto;border-radius:8px;display:block}
+  .svg-cap{font-family:var(--mono);font-size:11px;color:var(--subtle);display:flex;justify-content:space-between}
+
+  pre{background:#06080C;border:1px solid var(--border);border-radius:8px;padding:14px;overflow:auto;font-family:var(--mono);font-size:11.6px;line-height:1.45;max-height:420px;color:#A7F3D0;margin:0}
+  pre.wrap-cmd{white-space:pre-wrap;word-break:break-all;font-size:11.5px;padding:11px 12px}
+  .mcp-grid{display:grid;grid-template-columns:1fr;gap:14px;margin-top:16px}
+  @media(min-width:860px){.mcp-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+  .mcp-grid pre{white-space:pre-wrap;word-break:break-all;font-size:11.2px}
+  .foot{margin-top:28px;padding-top:16px;border-top:1px solid var(--border);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted)}
+  .foot a{color:#93C5FD;text-decoration:none}
+  .foot a:hover{text-decoration:underline}
+  .hidden{display:none}
 </style>
 </head>
 <body>
+<div class="topbar">
+  <div class="topbar-in">
+    <div class="brand-mark">
+      <span class="brand-dot"></span>
+      <span class="brand-name">LedgerGuard CFO</span>
+      <span class="brand-tag">v2.2 • ${mode.toUpperCase()} • 5 MCP TOOLS</span>
+    </div>
+    <div class="nav-links">
+      <a href="/health">/health</a>
+      <a href="/actions.json">/actions.json</a>
+      <a href="/api/card.svg?wallet=DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT">/api/card.svg</a>
+      <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">CoinGecko API ↗</a>
+    </div>
+  </div>
+</div>
+
 <div class="wrap">
-  <span class="badge">COINGECKO LONG TAIL • TRACK IDEA #3: SQUADS V4 MULTISIG CFO • 5 MCP TOOLS • MODE: ${mode.toUpperCase()}</span>
-  <h1>LedgerGuard CFO</h1>
-  <p class="sub">Autonomous <strong>Squads v4 Multisig Treasury &amp; Exit-NAV Proposal MCP</strong>. Resolves live <code>SQDS4ep65...</code> PDAs to Vault 0, ingests CoinGecko's Dec 1 Solana Wallets API (<code>/balances</code>, <code>/pnl</code>, 30-day <code>/transfers</code> burn &amp; runway), inspects Token-2022 <code>xStocks</code> <code>ScaledUiAmountConfig</code>, prices realizable exit NAV via <strong>Jupiter Swap V2</strong>, streams <strong>CoinGecko G4</strong> new launches, renders dynamic 600×600 SVG Blink cards, and compiles atomic unsigned <strong>Squads v4 + SHA-256 SPL Memo v2</strong> v0 transactions.</p>
+  <div class="hero">
+    <div class="kicker">CoinGecko Long Tail • Track Idea #3: Autonomous Squads v4 Multisig CFO</div>
+    <h1>Deterministic Treasury Valuation, Liquidity-Bounded Tranches &amp; Unsigned Squads v4 Proposals</h1>
+    <p class="lead">Resolves live <code>SQDS4ep65...</code> Multisig PDAs to Vault 0, pulls CoinGecko Dec 1 Solana Wallets API (<code>/balances</code>, <code>/pnl</code>, 30d <code>/transfers</code>), inspects Token-2022 <code>xStocks</code> &amp; on-chain CLMM LP vaults, prices exit NAV via <strong>Jupiter Swap V2</strong>, enforces slippage policy guardrails, and compiles unsigned <strong>Squads v4 + SHA-256 SPL Memo v2</strong> v0 transactions.</p>
+  </div>
 
-  <div class="card">
-    <strong>1. Audit Squads v4 Multisig PDA or Treasury Vault (Nominal vs. Realizable Exit NAV + 30d Runway)</strong>
-    <div class="row">
-      <input id="wallet" value="DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT" placeholder="Enter Squads v4 Multisig PDA or Vault pubkey"/>
-      <button class="sec" onclick="runTreasury()">Audit Squads / Vault</button>
+  <div class="grid-2">
+    <div class="panel">
+      <div class="tabs">
+        <button class="tab active" id="tabTreasury" onclick="switchMode('treasury')">1. Squads / Vault Audit</button>
+        <button class="tab" id="tabProposal" onclick="switchMode('proposal')">2. Unsigned Squads Proposal</button>
+        <button class="tab" id="tabToken" onclick="switchMode('token')">3. Token &amp; xStocks Exit Depth</button>
+        <button class="tab" id="tabG4" onclick="runG4()">4. G4 New Launches</button>
+      </div>
+
+      <div id="paneTreasury">
+        <div class="field-row">
+          <input id="wallet" value="DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT" placeholder="Squads v4 Multisig PDA or Solana Vault"/>
+          <button class="btn btn-primary" onclick="runTreasury()">Audit Vault</button>
+        </div>
+        <div class="presets">
+          <button class="preset" onclick="setWalletAndRun('DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT')">Live 2-of-3 Squads PDA</button>
+          <button class="preset" onclick="setWalletAndRun('7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU')">50-Asset Mainnet Vault</button>
+        </div>
+      </div>
+
+      <div id="paneProposal" class="hidden">
+        <div class="field-row">
+          <input id="msPda" value="DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT" placeholder="Squads v4 Multisig PDA"/>
+          <input id="proposer" value="6n75Y54KmcNPwKfBs2qBdVLZcRr7vc7i4vNKvVUYweqZ" placeholder="Proposer member pubkey"/>
+          <select id="cluster" style="max-width:140px"><option value="mainnet-beta">mainnet-beta</option><option value="devnet">devnet</option></select>
+          <button class="btn btn-amber" onclick="runSquadsProposal()">Compile v0 Tx</button>
+        </div>
+      </div>
+
+      <div id="paneToken" class="hidden">
+        <div class="field-row">
+          <input id="mint" value="Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh" placeholder="Solana SPL / Token-2022 Mint"/>
+          <button class="btn btn-primary" onclick="runToken()">Audit Token</button>
+        </div>
+        <div class="presets">
+          <button class="preset" onclick="pickMint('Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh')">NVDAx (xStock RWA)</button>
+          <button class="preset" onclick="pickMint('JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN')">JUP</button>
+          <button class="preset" onclick="pickMint('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263')">BONK</button>
+          <button class="preset" onclick="pickMint('SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3')">$SKR</button>
+        </div>
+      </div>
+
+      <div class="policy-bar">
+        <div class="policy-cell">
+          <label for="polStable">Target USDC (%)</label>
+          <input id="polStable" type="number" value="30" min="5" max="90"/>
+        </div>
+        <div class="policy-cell">
+          <label for="polConc">Max Single Asset (%)</label>
+          <input id="polConc" type="number" value="40" min="10" max="95"/>
+        </div>
+        <div class="policy-cell">
+          <label for="polSlip">Max Swap Impact (bps)</label>
+          <input id="polSlip" type="number" value="300" min="25" max="5000"/>
+        </div>
+      </div>
     </div>
-    <div class="row">
-      <button class="chip" onclick="document.getElementById('wallet').value='DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT';runTreasury()">Live 2-of-3 Squads v4 PDA</button>
-      <button class="chip" onclick="document.getElementById('wallet').value='7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';runTreasury()">50-Asset Solana Treasury</button>
-      <button class="chip" onclick="runG4()">Stream G4 New Solana Tokens</button>
+
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Remote Streamable HTTP MCP Endpoint</span>
+        <span class="brand-tag">POST /mcp • GET 405</span>
+      </div>
+      <pre class="wrap-cmd" style="max-height:110px;margin-bottom:10px">claude mcp add --transport http ledgerguard-cfo ${origin}/mcp</pre>
+      <div style="font-size:12px;color:var(--muted)">
+        Implements <code>initialize</code>, <code>notifications/initialized</code> (<code>202</code>), <code>ping</code>, JSON-RPC 2.0 batch arrays, and 5 grounded CFO tools. Zero private keys touch server or prompts.
+      </div>
     </div>
   </div>
 
-  <div class="card">
-    <strong>2. Build Atomic Unsigned Squads v4 Rebalance Proposal + Canonical SHA-256 SPL Memo v2 (v0 Tx)</strong>
-    <div class="row">
-      <input id="msPda" value="DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT" placeholder="Squads v4 Multisig PDA"/>
-      <input id="proposer" value="6n75Y54KmcNPwKfBs2qBdVLZcRr7vc7i4vNKvVUYweqZ" placeholder="Proposer member pubkey"/>
-      <select id="cluster" style="max-width:150px"><option value="mainnet-beta">mainnet-beta</option><option value="devnet">devnet</option></select>
-      <button class="warn" onclick="runSquadsProposal()">Build Unsigned Proposal</button>
+  <div class="panel" style="margin-top:16px">
+    <div class="panel-head">
+      <span class="panel-title" id="resHeading">Live CFO Telemetry &amp; 600×600 Vector Blink Card</span>
+      <span class="brand-tag" id="resStatus">READY</span>
+    </div>
+
+    <div class="kpi-strip" id="kpiStrip">
+      <div class="kpi"><div class="k">Nominal Spot NAV</div><div class="v" id="kNom">—</div><div class="s">CoinGecko Wallets API</div></div>
+      <div class="kpi"><div class="k">Realizable Exit NAV</div><div class="v" id="kExit">—</div><div class="s">Jupiter Swap V2</div></div>
+      <div class="kpi"><div class="k">Liquidity Haircut</div><div class="v" id="kHaircut">—</div><div class="s">Nominal vs Realizable</div></div>
+      <div class="kpi"><div class="k">Policy Execution Plan</div><div class="v" id="kPlan">—</div><div class="s" id="kPlanSub">Tranche / Verdict</div></div>
+    </div>
+
+    <div class="out-split">
+      <div class="svg-frame">
+        <img id="cardImg" alt="LedgerGuard CFO Live Vector Card"/>
+        <div class="svg-cap"><span>Solana Actions v2.2 Blink Icon</span><span>600×600 SVG</span></div>
+      </div>
+      <pre id="out">Loading live 2-of-3 Mainnet Squads v4 audit...</pre>
     </div>
   </div>
 
-  <div class="card">
-    <strong>3. Live Token &amp; 3-Tier Jupiter Swap V2 Exit-Depth Audit ($10K / $50K / $250K)</strong>
-    <div class="row">
-      <input id="mint" value="Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh" placeholder="Enter Solana SPL / Token-2022 mint"/>
-      <button onclick="runToken()">Audit Token</button>
-    </div>
-    <div class="row">
-      <button class="chip" onclick="pickMint('Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh')">NVDAx (xStock RWA)</button>
-      <button class="chip" onclick="pickMint('JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN')">JUP</button>
-      <button class="chip" onclick="pickMint('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263')">BONK</button>
-      <button class="chip" onclick="pickMint('SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3')">$SKR</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <strong>Live 600×600 CFO Blink Card &amp; Grounded JSON Output</strong>
-    <div class="out-grid">
-      <div class="svg-box"><img id="cardImg" src="/api/card.svg?wallet=DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT" alt="LedgerGuard CFO Live Vector Card"/></div>
-      <pre id="out">Click any button above to run a live grounded CoinGecko + Jupiter V2 + Squads v4 audit...</pre>
-    </div>
-  </div>
-
-  <div class="card">
-    <strong>Connect MCP Client (5 Tools • Spec-Compliant Streamable HTTP + Local Stdio)</strong>
-    <p style="font-size:13px;color:#94a3b8;margin:6px 0"><strong>Claude Code (Native Remote HTTP):</strong></p>
-    <pre>claude mcp add --transport http ledgerguard-cfo ${origin}/mcp</pre>
-    <p style="font-size:13px;color:#94a3b8;margin:6px 0"><strong>Claude Desktop (<code>claude_desktop_config.json</code> via <code>mcp-remote</code> bridge):</strong></p>
-    <pre>{
+  <div class="mcp-grid">
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">Claude Desktop (mcp-remote)</span></div>
+      <pre>{
   "mcpServers": {
     "ledgerguard-cfo": {
       "command": "npx",
@@ -200,51 +365,308 @@ function renderHtml(origin: string, mode: string): string {
     }
   }
 }</pre>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">Solana Actions v2.2 Blink Endpoints</span></div>
+      <pre>Manifest: GET  ${origin}/actions.json
+Inspect:  GET  ${origin}/api/actions/attest?wallet=&lt;SQUADS_PDA&gt;
+Draft Tx: POST ${origin}/api/actions/attest?wallet=&lt;SQUADS_PDA&gt;
+          {"account":"&lt;SIGNER_PUBKEY&gt;"}</pre>
+    </div>
   </div>
 
-  <p class="foot">Market &amp; on-chain data provided by <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">CoinGecko API</a>. Solana Actions v2.2 Blink manifest: <a href="/actions.json">/actions.json</a> | Dynamic SVG Card: <a href="/api/card.svg?wallet=DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT">/api/card.svg</a></p>
+  <div class="foot">
+    <span>Market &amp; on-chain data provided by <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">CoinGecko API</a>.</span>
+    <span>Squads v4 • Jupiter Swap V2 • Token-2022 • SPL Memo v2</span>
+  </div>
 </div>
+
 <script>
-function pickMint(m){ document.getElementById('mint').value = m; runToken(); }
-async function runToken(){
-  const m = document.getElementById('mint').value.trim();
-  const out = document.getElementById('out');
-  document.getElementById('cardImg').src = '/api/card.svg?mint=' + encodeURIComponent(m) + '&t=' + Date.now();
-  out.textContent = 'Running live CoinGecko + Solana RPC Token-2022 + Jupiter Swap V2 exit-depth audit...';
-  const r = await fetch('/api/token/' + encodeURIComponent(m));
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+function getPolicy(){
+  return {
+    targetStablePct: Number(document.getElementById('polStable').value) || 30,
+    maxSingleAssetPct: Number(document.getElementById('polConc').value) || 40,
+    maxSwapHaircutBps: Number(document.getElementById('polSlip').value) || 300
+  };
 }
+function policyQs(){
+  const p = getPolicy();
+  return 'targetStablePct=' + p.targetStablePct + '&maxSingleAssetPct=' + p.maxSingleAssetPct + '&maxSwapHaircutBps=' + p.maxSwapHaircutBps;
+}
+function switchMode(m){
+  ['Treasury','Proposal','Token'].forEach(k => {
+    document.getElementById('pane' + k).classList.toggle('hidden', k.toLowerCase() !== m);
+    document.getElementById('tab' + k).classList.toggle('active', k.toLowerCase() === m);
+  });
+}
+function setWalletAndRun(w){ document.getElementById('wallet').value = w; document.getElementById('msPda').value = w; runTreasury(); }
+function pickMint(m){ document.getElementById('mint').value = m; switchMode('token'); runToken(); }
+function fmtUsd(v){ return (v === null || v === undefined) ? 'n/a' : '$' + Number(v).toLocaleString(undefined,{maximumFractionDigits:2}); }
+
+function setKpis(items){
+  const ids = [['kNom',0],['kExit',1],['kHaircut',2],['kPlan',3]];
+  const strip = document.getElementById('kpiStrip');
+  strip.innerHTML = items.map(it =>
+    '<div class="kpi"><div class="k">' + it.k + '</div><div class="v ' + (it.cls||'') + '">' + it.v + '</div><div class="s">' + (it.s||'') + '</div></div>'
+  ).join('');
+}
+
 async function runTreasury(){
   const w = document.getElementById('wallet').value.trim();
   const out = document.getElementById('out');
-  document.getElementById('cardImg').src = '/api/card.svg?wallet=' + encodeURIComponent(w) + '&t=' + Date.now();
-  out.textContent = 'Resolving Squads v4 PDA + querying CoinGecko Dec 1 /balances, /pnl, 30d /transfers & Jupiter Swap V2...';
-  const r = await fetch('/api/treasury/' + encodeURIComponent(w));
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+  document.getElementById('resStatus').textContent = 'AUDITING...';
+  out.textContent = 'Resolving Squads v4 PDA + querying CoinGecko Dec 1 Wallets API & Jupiter Swap V2...';
+  const r = await fetch('/api/treasury/' + encodeURIComponent(w) + '?' + policyQs());
+  const d = await r.json();
+  // Load SVG card AFTER treasury fetch warms edge cache so both panels stay synchronized with zero RPC contention
+  document.getElementById('cardImg').src = '/api/card.svg?wallet=' + encodeURIComponent(w) + '&' + policyQs() + '&t=' + Date.now();
+  document.getElementById('resStatus').textContent = d.overallVerdict || 'DONE';
+  const tp = d.rebalancePlan && d.rebalancePlan.tranchePlan;
+  const hb = d.liquidityHaircutBps && d.liquidityHaircutBps.value;
+  setKpis([
+    { k: 'Nominal Spot NAV', v: fmtUsd(d.totalUsd && d.totalUsd.value), s: (d.squads && d.squads.isSquadsMultisig) ? 'Squads ' + d.squads.threshold + '-of-' + d.squads.membersCount : (d.holdingsCount || 0) + ' Holdings' },
+    { k: 'Realizable Exit NAV', v: fmtUsd(d.realizableExitNavUsd && d.realizableExitNavUsd.value), cls: hb > getPolicy().maxSwapHaircutBps ? 'v-bad' : 'v-good', s: 'Jupiter Swap V2' },
+    { k: 'Liquidity Haircut', v: hb !== null && hb !== undefined ? hb + ' bps' : 'n/a', cls: hb > getPolicy().maxSwapHaircutBps ? 'v-bad' : 'v-good', s: hb !== null ? (hb/100).toFixed(2) + '% exit drag' : '' },
+    { k: 'Tranche Policy Plan', v: tp && tp.requiredTranches > 1 ? '1 / ' + tp.requiredTranches + ' (' + fmtUsd(tp.tranche1Usd) + ')' : (d.overallVerdict || 'n/a'), cls: d.overallVerdict === 'HEALTHY' ? 'v-good' : 'v-warn', s: tp ? tp.strategy : '' }
+  ]);
+  out.textContent = JSON.stringify(d, null, 2);
 }
+
 async function runSquadsProposal(){
   const multisigPda = document.getElementById('msPda').value.trim();
   const proposerPubkey = document.getElementById('proposer').value.trim();
   const cluster = document.getElementById('cluster').value;
+  const p = getPolicy();
   const out = document.getElementById('out');
-  document.getElementById('cardImg').src = '/api/card.svg?wallet=' + encodeURIComponent(multisigPda) + '&t=' + Date.now();
-  out.textContent = 'Compiling atomic unsigned Squads v4 vaultTransactionCreate + proposalCreate + SHA-256 SPL Memo v2...';
+  document.getElementById('resStatus').textContent = 'COMPILING V0 TX...';
+  document.getElementById('cardImg').src = '/api/card.svg?wallet=' + encodeURIComponent(multisigPda) + '&' + policyQs() + '&t=' + Date.now();
+  out.textContent = 'Building unsigned Squads v4 vaultTransactionCreate + proposalCreate + SHA-256 SPL Memo v2...';
   const r = await fetch('/api/squads/proposal', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ multisigPda, proposerPubkey, cluster })
+    body: JSON.stringify({ multisigPda, proposerPubkey, cluster, ...p })
   });
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+  const d = await r.json();
+  const prop = d.proposal || {};
+  document.getElementById('resStatus').textContent = prop.proposalPayloadKind || 'BUILT';
+  setKpis([
+    { k: 'Payload Kind', v: prop.proposalPayloadKind === 'atomic_jupiter_swap' ? 'ATOMIC JUP V2' : 'VAULT DIRECTIVE', cls: 'v-good', s: 'Tx #' + (prop.transactionIndex || '1') },
+    { k: 'Packet Size', v: (prop.serializedBytes || 0) + ' / 1232 B', cls: 'v-good', s: 'Memo: ' + (prop.memoByteLength || 0) + ' B' },
+    { k: 'Tranche 1 Size', v: fmtUsd(d.rebalancePlan && d.rebalancePlan.tranchePlan && d.rebalancePlan.tranchePlan.tranche1Usd), s: 'Policy cap ≤' + p.maxSwapHaircutBps + ' bps' },
+    { k: 'Audit Verdict', v: d.auditVerdict || 'n/a', cls: d.auditVerdict === 'HEALTHY' ? 'v-good' : 'v-warn', s: cluster }
+  ]);
+  out.textContent = JSON.stringify(d, null, 2);
 }
+
+async function runToken(){
+  const m = document.getElementById('mint').value.trim();
+  const out = document.getElementById('out');
+  document.getElementById('resStatus').textContent = 'AUDITING TOKEN...';
+  document.getElementById('cardImg').src = '/api/card.svg?mint=' + encodeURIComponent(m) + '&t=' + Date.now();
+  out.textContent = 'Running CoinGecko Analyst + Solana RPC Token-2022/CLMM LP exclusion + 3-tier Jupiter V2 audit...';
+  const r = await fetch('/api/token/' + encodeURIComponent(m));
+  const d = await r.json();
+  document.getElementById('resStatus').textContent = (d.verdict || '') + ' (' + d.riskScore + '/100)';
+  const d50 = d.exitDepth && d.exitDepth[1];
+  setKpis([
+    { k: 'Verdict & Risk', v: (d.verdict || 'n/a') + ' (' + d.riskScore + ')', cls: d.verdict === 'PASS' ? 'v-good' : d.verdict === 'WARN' ? 'v-warn' : 'v-bad', s: d.symbol || '' },
+    { k: 'DEX Liquidity', v: fmtUsd(d.liquidityUsd && d.liquidityUsd.value), s: 'Spot: ' + fmtUsd(d.priceUsd && d.priceUsd.value) },
+    { k: 'LP Vaults Excluded', v: String(d.poolVaultsExcludedCount ?? 0), cls: (d.poolVaultsExcludedCount || 0) > 0 ? 'v-good' : '', s: 'Top-10 Non-LP: ' + ((d.top10HolderPct && d.top10HolderPct.value) ?? 'n/a') + '%' },
+    { k: '$50K Exit Impact', v: d50 && d50.priceImpactPct !== null ? d50.priceImpactPct + '%' : 'n/a', cls: d50 && d50.verdict === 'LIQUID' ? 'v-good' : 'v-warn', s: d50 ? d50.verdict : '' }
+  ]);
+  out.textContent = JSON.stringify(d, null, 2);
+}
+
 async function runG4(){
   const out = document.getElementById('out');
+  document.getElementById('resStatus').textContent = 'STREAMING G4...';
   out.textContent = 'Sampling CoinGecko Analyst OnchainNewToken (G4) Solana launches...';
   const r = await fetch('/api/g4/sample');
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+  const d = await r.json();
+  document.getElementById('resStatus').textContent = (d.events ? d.events.length : 0) + ' EVENTS';
+  out.textContent = JSON.stringify(d, null, 2);
 }
+
+runTreasury();
 </script>
 </body>
 </html>`
+}
+
+async function handleSingleMcpRpc(
+  body: any,
+  ctx: { proKey: string; jupiterApiKey: string; rpcUrl: string; devnetRpc: string },
+): Promise<{ status: number; payload: any | null }> {
+  if (!body || body.jsonrpc !== '2.0') {
+    return { status: 400, payload: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request' } } }
+  }
+  const { id, method, params } = body
+
+  if (typeof method === 'string' && (method.startsWith('notifications/') || id === undefined)) {
+    return { status: 202, payload: null }
+  }
+
+  if (method === 'ping') {
+    return { status: 200, payload: { jsonrpc: '2.0', id, result: {} } }
+  }
+
+  if (method === 'initialize') {
+    const clientProto = typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26'
+    return {
+      status: 200,
+      payload: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: clientProto,
+          capabilities: { tools: {} },
+          serverInfo: { name: 'ledgerguard-cfo', version: '2.2.0' },
+        },
+      },
+    }
+  }
+
+  if (method === 'tools/list') {
+    return { status: 200, payload: { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } } }
+  }
+
+  if (method === 'tools/call') {
+    const name = params?.name
+    const args = params?.arguments || {}
+
+    if (name === 'audit_squads_treasury' || name === 'audit_solana_treasury') {
+      const wallet = String(args.wallet || '').trim()
+      if (!isSolanaPubkey(wallet)) {
+        return {
+          status: 200,
+          payload: { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid wallet/Squads PDA' }] } },
+        }
+      }
+      const report = await auditSolanaTreasury({
+        wallet,
+        proKey: ctx.proKey,
+        rpcUrl: ctx.rpcUrl,
+        jupiterApiKey: ctx.jupiterApiKey,
+        policy: parsePolicyFromObject(args),
+      })
+      return {
+        status: 200,
+        payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] } },
+      }
+    }
+
+    if (name === 'build_squads_rebalance_proposal') {
+      const multisigPda = String(args.multisigPda || '').trim()
+      const proposerPubkey = String(args.proposerPubkey || '').trim()
+      const vaultIndex = Number.isInteger(args.vaultIndex) && args.vaultIndex >= 0 ? args.vaultIndex : 0
+      const cluster = args.cluster === 'devnet' ? 'devnet' : 'mainnet-beta'
+      if (!isSolanaPubkey(multisigPda) || !isSolanaPubkey(proposerPubkey)) {
+        return {
+          status: 200,
+          payload: { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid multisigPda or proposerPubkey' }] } },
+        }
+      }
+      const activeRpc = cluster === 'mainnet-beta' ? ctx.rpcUrl : ctx.devnetRpc
+      const audit = await auditSolanaTreasury({
+        wallet: multisigPda,
+        proKey: ctx.proKey,
+        rpcUrl: ctx.rpcUrl,
+        jupiterApiKey: ctx.jupiterApiKey,
+        policy: parsePolicyFromObject(args),
+      })
+      const tp = audit.rebalancePlan.tranchePlan
+      const proposal = await buildUnsignedSquadsRebalanceAndMemo({
+        multisigPda,
+        proposerPubkey,
+        vaultIndex,
+        canonicalMemoJson: audit.memoDigest,
+        compactMemoPipe: audit.memoCompactPipe,
+        rebalanceDirective: {
+          primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
+          primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
+          recommendedTrimUsd: tp.tranche1Usd || audit.rebalancePlan.recommendedTrimUsd,
+          usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
+          nominalNavUsd: audit.totalUsd.value ?? 0,
+          realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
+          trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
+          trancheNumber: 1,
+          totalTranches: tp.requiredTranches,
+        },
+        rpcUrl: activeRpc,
+        jupiterApiKey: ctx.jupiterApiKey,
+      })
+      return {
+        status: 200,
+        payload: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  { auditVerdict: audit.overallVerdict, policy: audit.policy, rebalancePlan: audit.rebalancePlan, proposal },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          },
+        },
+      }
+    }
+
+    if (name === 'audit_solana_token') {
+      const mint = String(args.mint || '').trim()
+      if (!isSolanaPubkey(mint)) {
+        return {
+          status: 200,
+          payload: { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid mint' }] } },
+        }
+      }
+      const report = await auditSolanaToken({ mint, proKey: ctx.proKey, rpcUrl: ctx.rpcUrl, jupiterApiKey: ctx.jupiterApiKey })
+      return {
+        status: 200,
+        payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] } },
+      }
+    }
+
+    if (name === 'draft_memo_attestation') {
+      const payer = String(args.payer || '').trim()
+      const memo = String(args.memo || '').trim()
+      const cluster = args.cluster === 'devnet' ? 'devnet' : 'mainnet-beta'
+      if (!isSolanaPubkey(payer) || memo.length < 4 || memo.length > 566) {
+        return {
+          status: 200,
+          payload: { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid payer or memo (4..566B)' }] } },
+        }
+      }
+      const drafted = await draftUnsignedMemoAttestation({
+        payer,
+        memo,
+        cluster,
+        rpcUrl: cluster === 'devnet' ? ctx.devnetRpc : ctx.rpcUrl,
+      })
+      return {
+        status: 200,
+        payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(drafted, null, 2) }] } },
+      }
+    }
+
+    if (name === 'watch_solana_new_tokens_g4') {
+      const durationMs = Number(args.durationMs) || 2500
+      const limit = Number(args.limit) || 10
+      const res = await sampleSolanaNewTokensG4({ proKey: ctx.proKey, durationMs, limit })
+      return {
+        status: 200,
+        payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] } },
+      }
+    }
+
+    return { status: 404, payload: { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } } }
+  }
+
+  return { status: 404, payload: { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${method}` } } }
 }
 
 export default {
@@ -258,6 +680,11 @@ export default {
     }
     if (request.method === 'HEAD' && (isActionPath || path === '/health' || path === '/' || path === '/api/card.svg')) {
       return new Response(null, { status: 200, headers: isActionPath ? ACTIONS_HEADERS : CORS })
+    }
+
+    // Streamable HTTP MCP Spec Compliance: GET /mcp returns 405 Method Not Allowed (Allow: POST, OPTIONS)
+    if (request.method === 'GET' && path === '/mcp') {
+      return new Response(null, { status: 405, headers: { ...CORS, Allow: 'POST, OPTIONS' } })
     }
 
     try {
@@ -277,7 +704,7 @@ export default {
         return jsonRes({
           ok: true,
           service: 'ledgerguard-cfo',
-          version: '2.1.0',
+          version: '2.2.0',
           mode,
           tools: MCP_TOOLS.map((t) => t.name),
           attribution: ATTRIBUTION,
@@ -288,9 +715,10 @@ export default {
       if (request.method === 'GET' && path === '/api/card.svg') {
         const wallet = url.searchParams.get('wallet')
         const mint = url.searchParams.get('mint')
+        const policy = parsePolicyFromSearch(url.searchParams)
         let svg: string
         if (wallet && isSolanaPubkey(wallet)) {
-          const rep = await auditSolanaTreasury({ wallet, proKey, rpcUrl, jupiterApiKey })
+          const rep = await auditSolanaTreasury({ wallet, proKey, rpcUrl, jupiterApiKey, policy })
           svg = renderTreasuryCardSvg(rep)
         } else {
           const targetMint = mint && isSolanaPubkey(mint) ? mint : 'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh'
@@ -307,13 +735,11 @@ export default {
         })
       }
 
-      // CoinGecko Analyst G4 New Solana Tokens bounded sample endpoint
       if (request.method === 'GET' && path === '/api/g4/sample') {
         const res = await sampleSolanaNewTokensG4({ proKey, durationMs: 2500, limit: 10 })
         return jsonRes(res, 200, 10)
       }
 
-      // Solana Actions v2.2 Blink manifest
       if (request.method === 'GET' && path === '/actions.json') {
         return jsonRes(
           {
@@ -325,7 +751,6 @@ export default {
         )
       }
 
-      // Solana Actions v2.2 GET: return Action metadata with dynamic 600x600 SVG CFO card
       if (request.method === 'GET' && path === '/api/actions/attest') {
         const wallet = url.searchParams.get('wallet')
         const mint = url.searchParams.get('mint') || 'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh'
@@ -382,7 +807,6 @@ export default {
         )
       }
 
-      // Solana Actions v2.2 POST: build real signable unsigned SPL Memo v2 v0 transaction
       if (request.method === 'POST' && path === '/api/actions/attest') {
         const body: any = await request.json().catch(() => null)
         const account = String(body?.account || '').trim()
@@ -425,7 +849,6 @@ export default {
         )
       }
 
-      // REST API: Token Audit
       const tokMatch = path.match(/^\/api\/token\/([^/]+)$/)
       if (request.method === 'GET' && tokMatch) {
         const mint = decodeURIComponent(tokMatch[1]).trim()
@@ -433,15 +856,14 @@ export default {
         return jsonRes(await auditSolanaToken({ mint, proKey, rpcUrl, jupiterApiKey }))
       }
 
-      // REST API: Squads v4 Multisig / Treasury Vault Audit
       const trMatch = path.match(/^\/api\/treasury\/([^/]+)$/)
       if (request.method === 'GET' && trMatch) {
         const wallet = decodeURIComponent(trMatch[1]).trim()
         if (!isSolanaPubkey(wallet)) return jsonRes({ error: 'Invalid Solana wallet or Squads PDA address' }, 400, 0)
-        return jsonRes(await auditSolanaTreasury({ wallet, proKey, rpcUrl, jupiterApiKey }))
+        const policy = parsePolicyFromSearch(url.searchParams)
+        return jsonRes(await auditSolanaTreasury({ wallet, proKey, rpcUrl, jupiterApiKey, policy }))
       }
 
-      // REST API: Build Atomic Unsigned Squads v4 Rebalance Proposal + SHA-256 SPL Memo v2
       if (request.method === 'POST' && path === '/api/squads/proposal') {
         const body: any = await request.json().catch(() => null)
         const multisigPda = String(body?.multisigPda || '').trim()
@@ -452,19 +874,30 @@ export default {
           return jsonRes({ error: 'Valid base58 multisigPda and proposerPubkey required' }, 400, 0)
         }
         const activeRpc = cluster === 'mainnet-beta' ? rpcUrl : devnetRpc
-        const audit = await auditSolanaTreasury({ wallet: multisigPda, proKey, rpcUrl, jupiterApiKey })
+        const audit = await auditSolanaTreasury({
+          wallet: multisigPda,
+          proKey,
+          rpcUrl,
+          jupiterApiKey,
+          policy: parsePolicyFromObject(body),
+        })
+        const tp = audit.rebalancePlan.tranchePlan
         const proposal = await buildUnsignedSquadsRebalanceAndMemo({
           multisigPda,
           proposerPubkey,
           vaultIndex,
           canonicalMemoJson: audit.memoDigest,
+          compactMemoPipe: audit.memoCompactPipe,
           rebalanceDirective: {
             primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
             primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
-            recommendedTrimUsd: audit.rebalancePlan.recommendedTrimUsd,
+            recommendedTrimUsd: tp.tranche1Usd || audit.rebalancePlan.recommendedTrimUsd,
             usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
             nominalNavUsd: audit.totalUsd.value ?? 0,
             realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
+            trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
+            trancheNumber: 1,
+            totalTranches: tp.requiredTranches,
           },
           rpcUrl: activeRpc,
           jupiterApiKey,
@@ -473,6 +906,7 @@ export default {
           {
             cluster,
             auditVerdict: audit.overallVerdict,
+            policy: audit.policy,
             nominalNavUsd: audit.totalUsd,
             realizableExitNavUsd: audit.realizableExitNavUsd,
             liquidityHaircutBps: audit.liquidityHaircutBps,
@@ -486,172 +920,28 @@ export default {
         )
       }
 
-      // Spec-Compliant Remote Stateless HTTP MCP endpoint (POST /mcp) — 5 Tools
+      // Spec-Compliant Remote Stateless HTTP MCP endpoint (POST /mcp — single OR JSON-RPC 2.0 batch arrays)
       if (request.method === 'POST' && path === '/mcp') {
         const body: any = await request.json().catch(() => null)
-        if (!body || body.jsonrpc !== '2.0') {
-          return jsonRes({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request' } }, 400, 0)
-        }
-        const { id, method, params } = body
+        const ctx = { proKey, jupiterApiKey, rpcUrl, devnetRpc }
 
-        if (typeof method === 'string' && (method.startsWith('notifications/') || id === undefined)) {
-          return new Response(null, { status: 202, headers: CORS })
-        }
-
-        if (method === 'ping') {
-          return jsonRes({ jsonrpc: '2.0', id, result: {} }, 200, 0)
-        }
-
-        if (method === 'initialize') {
-          const clientProto = typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26'
-          return jsonRes(
-            {
-              jsonrpc: '2.0',
-              id,
-              result: {
-                protocolVersion: clientProto,
-                capabilities: { tools: {} },
-                serverInfo: { name: 'ledgerguard-cfo', version: '2.1.0' },
-              },
-            },
-            200,
-            0,
-          )
-        }
-
-        if (method === 'tools/list') {
-          return jsonRes({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } }, 200, 0)
-        }
-
-        if (method === 'tools/call') {
-          const name = params?.name
-          const args = params?.arguments || {}
-
-          if (name === 'audit_squads_treasury' || name === 'audit_solana_treasury') {
-            const wallet = String(args.wallet || '').trim()
-            if (!isSolanaPubkey(wallet)) {
-              return jsonRes(
-                { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid wallet/Squads PDA' }] } },
-                200,
-                0,
-              )
-            }
-            const report = await auditSolanaTreasury({ wallet, proKey, rpcUrl, jupiterApiKey })
-            return jsonRes(
-              { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] } },
-              200,
-              0,
-            )
+        if (Array.isArray(body)) {
+          if (body.length === 0) {
+            return jsonRes({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Empty JSON-RPC batch' } }, 400, 0)
           }
-
-          if (name === 'build_squads_rebalance_proposal') {
-            const multisigPda = String(args.multisigPda || '').trim()
-            const proposerPubkey = String(args.proposerPubkey || '').trim()
-            const vaultIndex = Number.isInteger(args.vaultIndex) && args.vaultIndex >= 0 ? args.vaultIndex : 0
-            const cluster = args.cluster === 'devnet' ? 'devnet' : 'mainnet-beta'
-            if (!isSolanaPubkey(multisigPda) || !isSolanaPubkey(proposerPubkey)) {
-              return jsonRes(
-                { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid multisigPda or proposerPubkey' }] } },
-                200,
-                0,
-              )
-            }
-            const activeRpc = cluster === 'mainnet-beta' ? rpcUrl : devnetRpc
-            const audit = await auditSolanaTreasury({ wallet: multisigPda, proKey, rpcUrl, jupiterApiKey })
-            const proposal = await buildUnsignedSquadsRebalanceAndMemo({
-              multisigPda,
-              proposerPubkey,
-              vaultIndex,
-              canonicalMemoJson: audit.memoDigest,
-              rebalanceDirective: {
-                primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
-                primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
-                recommendedTrimUsd: audit.rebalancePlan.recommendedTrimUsd,
-                usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
-                nominalNavUsd: audit.totalUsd.value ?? 0,
-                realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
-              },
-              rpcUrl: activeRpc,
-              jupiterApiKey,
-            })
-            return jsonRes(
-              {
-                jsonrpc: '2.0',
-                id,
-                result: {
-                  content: [
-                    {
-                      type: 'text',
-                      text: JSON.stringify(
-                        { auditVerdict: audit.overallVerdict, rebalancePlan: audit.rebalancePlan, proposal },
-                        null,
-                        2,
-                      ),
-                    },
-                  ],
-                },
-              },
-              200,
-              0,
-            )
+          const results = await Promise.all(body.map((item) => handleSingleMcpRpc(item, ctx)))
+          const payloads = results.map((r) => r.payload).filter((p) => p !== null)
+          if (payloads.length === 0) {
+            return new Response(null, { status: 202, headers: CORS })
           }
-
-          if (name === 'audit_solana_token') {
-            const mint = String(args.mint || '').trim()
-            if (!isSolanaPubkey(mint)) {
-              return jsonRes(
-                { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid mint' }] } },
-                200,
-                0,
-              )
-            }
-            const report = await auditSolanaToken({ mint, proKey, rpcUrl, jupiterApiKey })
-            return jsonRes(
-              { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] } },
-              200,
-              0,
-            )
-          }
-
-          if (name === 'draft_memo_attestation') {
-            const payer = String(args.payer || '').trim()
-            const memo = String(args.memo || '').trim()
-            const cluster = args.cluster === 'devnet' ? 'devnet' : 'mainnet-beta'
-            if (!isSolanaPubkey(payer) || memo.length < 4 || memo.length > 566) {
-              return jsonRes(
-                { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Invalid payer or memo (4..566B)' }] } },
-                200,
-                0,
-              )
-            }
-            const drafted = await draftUnsignedMemoAttestation({
-              payer,
-              memo,
-              cluster,
-              rpcUrl: cluster === 'devnet' ? devnetRpc : rpcUrl,
-            })
-            return jsonRes(
-              { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(drafted, null, 2) }] } },
-              200,
-              0,
-            )
-          }
-
-          if (name === 'watch_solana_new_tokens_g4') {
-            const durationMs = Number(args.durationMs) || 2500
-            const limit = Number(args.limit) || 10
-            const res = await sampleSolanaNewTokensG4({ proKey, durationMs, limit })
-            return jsonRes(
-              { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] } },
-              200,
-              0,
-            )
-          }
-
-          return jsonRes({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } }, 404, 0)
+          return jsonRes(payloads, 200, 0)
         }
 
-        return jsonRes({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${method}` } }, 404, 0)
+        const single = await handleSingleMcpRpc(body, ctx)
+        if (single.payload === null) {
+          return new Response(null, { status: single.status, headers: CORS })
+        }
+        return jsonRes(single.payload, single.status, 0)
       }
 
       return jsonRes({ error: 'Not found' }, 404, 0)
