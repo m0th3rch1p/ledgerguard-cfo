@@ -22,16 +22,16 @@ function shortAddr(a: string): string {
 export function renderTreasuryCardSvg(rep: TreasuryAuditReport): string {
   const v = rep.overallVerdict
   const badgeColor =
-    v === 'HEALTHY' ? '#10B981' : v === 'CONCENTRATED' ? '#F59E0B' : '#F43F5E'
+    v === 'HEALTHY' ? '#10B981' : v === 'CONCENTRATED' || v === 'UNVERIFIED' ? '#F59E0B' : '#F43F5E'
   const badgeBg =
-    v === 'HEALTHY' ? '#052E22' : v === 'CONCENTRATED' ? '#2E1A04' : '#350B16'
+    v === 'HEALTHY' ? '#052E22' : v === 'CONCENTRATED' || v === 'UNVERIFIED' ? '#2E1A04' : '#350B16'
 
   const sqdsLabel = rep.squads.isSquadsMultisig
     ? `SQUADS V4 • ${rep.squads.threshold}-OF-${rep.squads.membersCount} • TX #${rep.squads.transactionIndex}`
     : 'SOLANA TREASURY VAULT'
 
-  const nom = rep.totalUsd.value ?? 0
-  const exit = rep.realizableExitNavUsd.value ?? nom
+  const nom = rep.totalUsd.value
+  const exit = rep.realizableExitNavUsd.value
   const haircutBps = rep.liquidityHaircutBps.value ?? 0
   const haircutPct = (haircutBps / 100).toFixed(2)
   const stablePct = rep.stablecoinRatioPct.value ?? 0
@@ -41,12 +41,12 @@ export function renderTreasuryCardSvg(rep: TreasuryAuditReport): string {
   const runwayTxt =
     rep.runwayDays.value !== null
       ? `${rep.runwayDays.value}d runway ($${rep.dailyBurnUsd.value ?? 0}/d burn)`
-      : rep.burnRate30dUsd.value === 0
-        ? 'No 30d SPL outflow'
-        : 'n/a'
+      : rep.runwayNote.slice(0, 60) || 'n/a'
 
   const tp = rep.rebalancePlan.tranchePlan
-  const actionLine = !rep.rebalancePlan.required
+  const actionLine = rep.coverage !== 'complete'
+    ? `Not assessed: ${rep.coverageGaps[0] ?? 'balances could not be read'}`
+    : !rep.rebalancePlan.required
     ? `Within guardrails (USDC ≥${rep.policy.targetStablePct}%, Haircut ≤${rep.policy.maxSwapHaircutBps} bps)`
     : tp.strategy === 'LIQUIDITY_BOUNDED_TWAP_TRANCHE'
       ? `Tranche 1/${tp.requiredTranches}: Trim ${fmtUsd(tp.tranche1Usd)} ${rep.rebalancePlan.primaryTrimSymbol || 'SPL'} → USDC (≤${tp.maxSwapHaircutBps} bps cap)`

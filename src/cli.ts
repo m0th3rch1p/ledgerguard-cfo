@@ -1,7 +1,12 @@
 #!/usr/bin/env node
-import { auditSolanaToken, auditSolanaTreasury, isSolanaPubkey } from './treasury-auditor.ts'
+import { auditSolanaToken, auditSolanaTreasury, isSolanaPubkey, rebalanceDirectiveFrom } from './treasury-auditor.ts'
 import { draftUnsignedMemoAttestation } from './solana-attest.ts'
 import { buildUnsignedSquadsRebalanceAndMemo } from './squads-proposal.ts'
+
+process.on('uncaughtException', (err) => {
+  console.error(`Error: ${err.message}`)
+  process.exit(1)
+})
 
 const [, , cmd, arg1, arg2, arg3] = process.argv
 const proKey = process.env.COINGECKO_PRO_API_KEY || ''
@@ -36,24 +41,12 @@ if (cmd === 'treasury') {
   const cluster = arg3 === 'devnet' ? 'devnet' : 'mainnet-beta'
   const activeRpc = cluster === 'mainnet-beta' ? rpcUrl : devnetRpc
   const audit = await auditSolanaTreasury({ wallet: arg1, proKey, rpcUrl, jupiterApiKey })
-  const tp = audit.rebalancePlan.tranchePlan
   const proposal = await buildUnsignedSquadsRebalanceAndMemo({
     multisigPda: arg1,
     proposerPubkey: arg2,
     canonicalMemoJson: audit.memoDigest,
     compactMemoPipe: audit.memoCompactPipe,
-    rebalanceDirective: {
-      primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
-      primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
-      recommendedTrimUsd: tp.tranche1Usd || audit.rebalancePlan.recommendedTrimUsd,
-      usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
-      nominalNavUsd: audit.totalUsd.value ?? 0,
-      realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
-      trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
-      trancheNumber: 1,
-      totalTranches: tp.requiredTranches,
-      maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
-    },
+    rebalanceDirective: rebalanceDirectiveFrom(audit),
     rpcUrl: activeRpc,
     jupiterApiKey,
   })

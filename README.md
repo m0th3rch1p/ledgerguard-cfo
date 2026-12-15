@@ -1,6 +1,6 @@
 # LedgerGuard CFO — Autonomous Squads v4 Multisig Treasury & Exit-NAV Proposal MCP
 
-> **Purpose-built for CoinGecko *Long Tail: AI Agents* Track Idea #3 ("Treasury agent for Squads multisigs"):** Input any **Squads v4 Multisig PDA** (`SQDS4ep65...`) or Solana Vault to read live on-chain threshold/members/txIndex and derive **Vault 0 PDA**, ingest CoinGecko's **December 1, 2026 Solana Wallets API** (`/balances` with exact `BigInt(balance_raw)`, `/pnl`, paired UNIX 30-day `/transfers` with depleted-mint pricing for burn & runway), inspect **Token-2022 `xStocks` (`ScaledUiAmountConfig`)**, `permanentDelegate`, `transferFeeConfig`, and on-chain **CLMM/DLMM/Whirlpool LP token vaults** on Solana RPC, price **Nominal NAV vs. Realizable Exit NAV (`haircut_bps`)** via live **Jupiter Swap V2 (`api.jup.ag/swap/v2/order`)**, enforce configurable **liquidity-bounded TWAP tranche guardrails** (`maxSwapHaircutBps`), render **dynamic 600×600 dark-mode SVG CFO Blink cards (`/api/card.svg`)**, stream **CoinGecko Analyst `OnchainNewToken` (`G4`)** launches, and compile an **atomic unsigned Solana v0 `VersionedTransaction`** bundling **Squads v4 (`vaultTransactionCreate` + `proposalCreate`)** + a **SHA-256 SPL Memo v2** verdict stamp strictly within the 1,232-byte Solana packet ceiling.
+> **Purpose-built for CoinGecko *Long Tail: AI Agents* Track Idea #3 ("Treasury agent for Squads multisigs"):** Input any **Squads v4 Multisig PDA** (`SQDS4ep65...`) or Solana Vault to read live on-chain threshold/members/txIndex and derive **Vault 0 PDA**, ingest CoinGecko's **December 1, 2026 Solana Wallets API** (`/balances` with exact `BigInt(balance_raw)`, `/pnl`, paired UNIX 30-day `/transfers` for stablecoin burn & runway, with swaps excluded), inspect **Token-2022 `xStocks` (`ScaledUiAmountConfig`)**, `permanentDelegate`, `transferFeeConfig`, and on-chain **CLMM/DLMM/Whirlpool LP token vaults** on Solana RPC, price **Nominal NAV vs. Realizable Exit NAV (`haircut_bps`)** via live **Jupiter Swap V2 (`api.jup.ag/swap/v2/order`)**, enforce configurable **liquidity-bounded TWAP tranche guardrails** (`maxSwapHaircutBps`), render **dynamic 600×600 dark-mode SVG CFO Blink cards (`/api/card.svg`)**, stream **CoinGecko Analyst `OnchainNewToken` (`G4`)** launches, and compile an **atomic unsigned Solana v0 `VersionedTransaction`** bundling **Squads v4 (`vaultTransactionCreate` + `proposalCreate`)** + a **SHA-256 SPL Memo v2** verdict stamp strictly within the 1,232-byte Solana packet ceiling.
 
 - **Track:** CoinGecko *Long Tail* Hackathon — **AI Agents**
 - **Live Judge Verifier, 5-Tool Remote HTTP MCP & Solana Actions v2.2 Blink:** `https://ledgerguard-mcp.binasta.workers.dev`
@@ -31,13 +31,13 @@
 | Capability | Commodity Token-DD MCP | LedgerGuard CFO v2.2 |
 |---|---|---|
 | **Squads v4 Governance Resolution** | None | Reads live `SQDS4ep65...` Multisig PDA (`threshold`, `members`, `transactionIndex`) & derives Vault 0 PDA in 1 RPC call |
-| **CoinGecko Dec 1 Solana Wallets API** | Omitted | Full `/balances` (`BigInt(balance_raw)` precision), `/pnl`, paired UNIX 30d `/transfers` + depleted-mint pricing for burn/runway |
+| **CoinGecko Dec 1 Solana Wallets API** | Omitted | Full `/balances` (`BigInt(balance_raw)` precision), `/pnl`, cursor-paged 29-day `/transfers` for stablecoin burn and runway. Swaps are not counted as spending |
 | **Liquidity-Bounded Policy Tranches** | None (dumps entire bag) | Enforces `targetStablePct`, `maxSingleAssetPct`, `maxSwapHaircutBps` (default 300 bps) — auto-chunks thin-pool trims into TWAP Tranche 1 verified on Jupiter Swap V2 |
 | **Executable Squads v4 Rebalance** | Read-only chat or 0-lamport no-op | Wraps a real Jupiter swap (`/swap/v2/build`) + `proposalCreate` + SHA-256 SPL Memo v2 in one **`<=1,232B`** transaction. The swap needs **only the vault's signature** and is simulated before it is returned. If it can't execute, you get a `blockedReason` and no transaction. Jupiter has no Devnet, so Devnet proposals carry a governance memo and move no funds |
 | **Token-2022 `xStocks` & CLMM Vault Exclusion** | Basic SPL only | Solana RPC `mintAuthority`, `freezeAuthority`, `permanentDelegate`, `transferFeeConfig`, `ScaledUiAmountConfig` (`NVDAx` scores clean `PASS`), plus batched RPC owner resolution excluding Orca/Raydium/Meteora/PumpSwap LP vaults |
 | **Visual Agent / Blink Surface** | Raw JSON / 16px favicon | Dynamic **600×600 vector SVG CFO Card** (`/api/card.svg`) powering Solana Actions v2.2 Blinks & Institutional Web Verifier |
 | **Real-Time New-Token Streaming (Tool #5)** | Polling only | **`watch_solana_new_tokens_g4`** MCP tool streaming CoinGecko Analyst **`OnchainNewToken` (`G4`)** WebSocket (with `new_pools` snapshot fallback) |
-| **Zero-Hallucination Guarantee** | LLM fills blanks | Every metric wrapped in `{ value, source, fetchedAt, status: "grounded" \| "unavailable" }` across Worker, MCP & CLI; refuses `PASS` when data is unavailable |
+| **Complete or Says So** | LLM fills blanks | Every figure is `{ value, source, fetchedAt, status }`, where status is `grounded`, `partial` or `unavailable`. The audit also reports `coverage`. If any balance or price is missing, the verdict is `UNVERIFIED`, the gaps are listed, and nothing is proposed |
 
 ---
 
@@ -48,7 +48,7 @@
 | Vault SPL & Native Balances *(Dec 1 Analyst)* | `GET /api/v3/onchain/wallets/{vault}/balances?networks=solana` | `src/treasury-auditor.ts` |
 | Vault Realized & Unrealized PnL *(Analyst)* | `GET /api/v3/onchain/wallets/{vault}/pnl?networks=solana` | `src/treasury-auditor.ts` |
 | 30-Day SPL Transfer Burn & Runway *(Dec 1 Analyst)* | `GET /api/v3/onchain/networks/solana/wallets/{vault}/transfers?from=...&to=...` | `src/treasury-auditor.ts` |
-| Depleted Outflow Mint Pricing | `GET /api/v3/simple/token_price/solana` | `src/treasury-auditor.ts` |
+| Second Price Check for Held Tokens `/balances` Could Not Price | `GET /api/v3/simple/token_price/solana` | `src/treasury-auditor.ts` |
 | Token Price, FDV, 24h Volume & DEX Reserves | `GET /api/v3/onchain/networks/solana/tokens/{mint}` | `src/treasury-auditor.ts` |
 | Token GT Security Score & Metadata | `GET /api/v3/onchain/networks/solana/tokens/{mint}/info` | `src/treasury-auditor.ts` |
 | DEX Pool Addresses (for LP Vault Exclusion) | `GET /api/v3/onchain/networks/solana/tokens/{mint}/pools` | `src/treasury-auditor.ts` |

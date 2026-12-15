@@ -35,7 +35,7 @@ export const STANDING_LIQUIDITY_DEXES = [
 export const DEFAULT_PROPOSAL_SLIPPAGE_BPS = 150
 export const DEFAULT_MAX_PRICE_SHORTFALL_BPS = 300
 
-function rpcCandidatesFor(rpcUrl: string): string[] {
+export function rpcCandidatesFor(rpcUrl: string): string[] {
   return Array.from(
     new Set(
       rpcUrl.includes('devnet')
@@ -48,7 +48,7 @@ function rpcCandidatesFor(rpcUrl: string): string[] {
 export interface CanonicalVerdictPayload {
   v: 'lg-v1'
   vault: string
-  verdict: 'HEALTHY' | 'CONCENTRATED' | 'CRITICAL' | 'REBALANCE_REQUIRED'
+  verdict: 'HEALTHY' | 'CONCENTRATED' | 'CRITICAL' | 'REBALANCE_REQUIRED' | 'UNVERIFIED'
   nav_usd: string
   exit_usd: string
   haircut_bps: number
@@ -125,6 +125,8 @@ export interface ResolvedSquadsInfo {
   staleTransactionIndex: string | null
   /** Squads permission bits: 1 = Initiate, 2 = Vote, 4 = Execute */
   members?: Array<{ key: string; permissionMask: number }>
+  /** 'unreadable' means no RPC answered, so nothing below can be trusted. */
+  accountStatus?: 'squads' | 'wallet' | 'missing' | 'other_program' | 'unreadable'
 }
 
 export function canInitiateProposals(info: ResolvedSquadsInfo, pubkey: string): boolean {
@@ -162,6 +164,7 @@ export async function resolveSquadsMultisigOrVault(params: {
   }
 
   const rpcCandidates = rpcCandidatesFor(rpcUrl)
+  let accountMissing = false
   const pubkey = new PublicKey(params.address)
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -182,7 +185,10 @@ export async function resolveSquadsMultisigOrVault(params: {
         const j: any = await res.json()
         if (j?.error) continue
         const val = j?.result?.value
-        if (!val) continue
+        if (!val) {
+          if (j?.result && val === null) accountMissing = true
+          continue
+        }
         if (String(val.owner || '') === SQUADS_V4_PROGRAM_ID.toBase58()) {
           const b64 = Array.isArray(val.data) ? val.data[0] : ''
           const buf = Buffer.from(b64, 'base64')
@@ -198,6 +204,7 @@ export async function resolveSquadsMultisigOrVault(params: {
             membersCount: Array.isArray(msAccount.members) ? msAccount.members.length : null,
             transactionIndex: msAccount.transactionIndex.toString(),
             staleTransactionIndex: msAccount.staleTransactionIndex.toString(),
+            accountStatus: 'squads',
             members: msAccount.members.map((m) => ({ key: m.key.toBase58(), permissionMask: m.permissions.mask })),
           }
           if (cfCache) {
@@ -225,11 +232,13 @@ export async function resolveSquadsMultisigOrVault(params: {
           membersCount: null,
           transactionIndex: null,
           staleTransactionIndex: null,
+          accountStatus: String(val.owner) === PublicKey.default.toBase58() ? 'wallet' : 'other_program',
         }
       } catch {
         // try next RPC
       }
     }
+    if (accountMissing) break
     if (attempt === 0) await new Promise((r) => setTimeout(r, 250))
   }
 
@@ -243,6 +252,7 @@ export async function resolveSquadsMultisigOrVault(params: {
     membersCount: null,
     transactionIndex: null,
     staleTransactionIndex: null,
+    accountStatus: accountMissing ? 'missing' : 'unreadable',
   }
 }
 

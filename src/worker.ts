@@ -1,4 +1,11 @@
-import { auditSolanaToken, auditSolanaTreasury, isSolanaPubkey, type TreasuryPolicyGuardrails } from './treasury-auditor.ts'
+import {
+  auditSolanaToken,
+  auditSolanaTreasury,
+  isSolanaPubkey,
+  NotATreasuryError,
+  rebalanceDirectiveFrom,
+  type TreasuryPolicyGuardrails,
+} from './treasury-auditor.ts'
 import { buildUnsignedSquadsRebalanceAndMemo } from './squads-proposal.ts'
 import { draftUnsignedMemoAttestation } from './solana-attest.ts'
 import { renderTokenCardSvg, renderTreasuryCardSvg } from './card-svg.ts'
@@ -285,7 +292,7 @@ function renderHtml(origin: string, mode: string): string {
       <div id="paneProposal" class="hidden">
         <div class="field-row">
           <input id="msPda" value="DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT" placeholder="Squads v4 Multisig PDA"/>
-          <input id="proposer" value="6n75Y54KmcNPwKfBs2qBdVLZcRr7vc7i4vNKvVUYweqZ" placeholder="Proposer member pubkey"/>
+          <input id="proposer" value="14B7i1k6CooYuuG7pVXFyed7NqekyPmwoddC6r3A5y6i" placeholder="Proposer member pubkey"/>
           <select id="cluster" style="max-width:140px"><option value="mainnet-beta">mainnet-beta</option><option value="devnet">devnet</option></select>
           <button class="btn btn-amber" onclick="runSquadsProposal()">Compile v0 Tx</button>
         </div>
@@ -420,7 +427,7 @@ async function runTreasury(){
   const d = await r.json();
   // Load SVG card AFTER treasury fetch warms edge cache so both panels stay synchronized with zero RPC contention
   document.getElementById('cardImg').src = '/api/card.svg?wallet=' + encodeURIComponent(w) + '&' + policyQs() + '&t=' + Date.now();
-  document.getElementById('resStatus').textContent = d.overallVerdict || 'DONE';
+  document.getElementById('resStatus').textContent = d.overallVerdict || d.error || 'ERROR';
   const tp = d.rebalancePlan && d.rebalancePlan.tranchePlan;
   const hb = d.liquidityHaircutBps && d.liquidityHaircutBps.value;
   setKpis([
@@ -493,10 +500,22 @@ runTreasury();
 </html>`
 }
 
-async function handleSingleMcpRpc(
-  body: any,
-  ctx: { proKey: string; jupiterApiKey: string; rpcUrl: string; devnetRpc: string },
-): Promise<{ status: number; payload: any | null }> {
+type McpContext = { proKey: string; jupiterApiKey: string; rpcUrl: string; devnetRpc: string }
+
+/** A tool that throws becomes an MCP error result, so one bad call can't fail a whole batch. */
+async function handleSingleMcpRpc(body: any, ctx: McpContext): Promise<{ status: number; payload: any | null }> {
+  try {
+    return await dispatchMcpRpc(body, ctx)
+  } catch (err) {
+    const text = err instanceof Error ? err.message : String(err)
+    return {
+      status: 200,
+      payload: { jsonrpc: '2.0', id: body?.id ?? null, result: { isError: true, content: [{ type: 'text', text }] } },
+    }
+  }
+}
+
+async function dispatchMcpRpc(body: any, ctx: McpContext): Promise<{ status: number; payload: any | null }> {
   if (!body || body.jsonrpc !== '2.0') {
     return { status: 400, payload: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request' } } }
   }
@@ -569,30 +588,19 @@ async function handleSingleMcpRpc(
       const activeRpc = cluster === 'mainnet-beta' ? ctx.rpcUrl : ctx.devnetRpc
       const audit = await auditSolanaTreasury({
         wallet: multisigPda,
+        vaultIndex,
         proKey: ctx.proKey,
         rpcUrl: ctx.rpcUrl,
         jupiterApiKey: ctx.jupiterApiKey,
         policy: parsePolicyFromObject(args),
       })
-      const tp = audit.rebalancePlan.tranchePlan
       const proposal = await buildUnsignedSquadsRebalanceAndMemo({
         multisigPda,
         proposerPubkey,
         vaultIndex,
         canonicalMemoJson: audit.memoDigest,
         compactMemoPipe: audit.memoCompactPipe,
-        rebalanceDirective: {
-          primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
-          primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
-          recommendedTrimUsd: tp.tranche1Usd || audit.rebalancePlan.recommendedTrimUsd,
-          usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
-          nominalNavUsd: audit.totalUsd.value ?? 0,
-          realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
-          trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
-          trancheNumber: 1,
-          totalTranches: tp.requiredTranches,
-          maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
-        },
+        rebalanceDirective: rebalanceDirectiveFrom(audit),
         rpcUrl: activeRpc,
         jupiterApiKey: ctx.jupiterApiKey,
       })
@@ -877,30 +885,19 @@ export default {
         const activeRpc = cluster === 'mainnet-beta' ? rpcUrl : devnetRpc
         const audit = await auditSolanaTreasury({
           wallet: multisigPda,
+          vaultIndex,
           proKey,
           rpcUrl,
           jupiterApiKey,
           policy: parsePolicyFromObject(body),
         })
-        const tp = audit.rebalancePlan.tranchePlan
         const proposal = await buildUnsignedSquadsRebalanceAndMemo({
           multisigPda,
           proposerPubkey,
           vaultIndex,
           canonicalMemoJson: audit.memoDigest,
           compactMemoPipe: audit.memoCompactPipe,
-          rebalanceDirective: {
-            primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
-            primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
-            recommendedTrimUsd: tp.tranche1Usd || audit.rebalancePlan.recommendedTrimUsd,
-            usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
-            nominalNavUsd: audit.totalUsd.value ?? 0,
-            realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
-            trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
-            trancheNumber: 1,
-            totalTranches: tp.requiredTranches,
-            maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
-          },
+          rebalanceDirective: rebalanceDirectiveFrom(audit),
           rpcUrl: activeRpc,
           jupiterApiKey,
         })
@@ -949,7 +946,7 @@ export default {
       return jsonRes({ error: 'Not found' }, 404, 0)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      return jsonRes({ error: msg }, 500, 0, isActionPath ? ACTIONS_HEADERS : {})
+      return jsonRes({ error: msg }, err instanceof NotATreasuryError ? 422 : 500, 0, isActionPath ? ACTIONS_HEADERS : {})
     }
   },
 }

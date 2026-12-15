@@ -2,7 +2,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { auditSolanaToken, auditSolanaTreasury, isSolanaPubkey } from './treasury-auditor.ts'
+import { auditSolanaToken, auditSolanaTreasury, isSolanaPubkey, rebalanceDirectiveFrom } from './treasury-auditor.ts'
 import { draftUnsignedMemoAttestation } from './solana-attest.ts'
 import { buildUnsignedSquadsRebalanceAndMemo } from './squads-proposal.ts'
 import { sampleSolanaNewTokensG4 } from './g4-sentinel.ts'
@@ -61,30 +61,19 @@ server.tool(
     const rpc = cluster === 'mainnet-beta' ? RPC_URL : DEVNET_RPC
     const audit = await auditSolanaTreasury({
       wallet: multisigPda,
+      vaultIndex,
       proKey: PRO_KEY,
       rpcUrl: RPC_URL,
       jupiterApiKey: JUP_KEY,
       policy: { targetStablePct, maxSingleAssetPct, maxSwapHaircutBps },
     })
-    const tp = audit.rebalancePlan.tranchePlan
     const proposal = await buildUnsignedSquadsRebalanceAndMemo({
       multisigPda,
       proposerPubkey,
       vaultIndex,
       canonicalMemoJson: audit.memoDigest,
       compactMemoPipe: audit.memoCompactPipe,
-      rebalanceDirective: {
-        primaryTrimMint: audit.rebalancePlan.primaryTrimMint,
-        primaryTrimSymbol: audit.rebalancePlan.primaryTrimSymbol,
-        recommendedTrimUsd: tp.tranche1Usd || audit.rebalancePlan.recommendedTrimUsd,
-        usdcDeficitUsd: audit.rebalancePlan.usdcDeficitUsd,
-        nominalNavUsd: audit.totalUsd.value ?? 0,
-        realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
-        trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
-        trancheNumber: 1,
-        totalTranches: tp.requiredTranches,
-        maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
-      },
+      rebalanceDirective: rebalanceDirectiveFrom(audit),
       rpcUrl: rpc,
       jupiterApiKey: JUP_KEY,
     })

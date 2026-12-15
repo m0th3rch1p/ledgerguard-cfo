@@ -102,11 +102,12 @@ test('computes liquidity-bounded TWAP tranche sizing and BigInt raw units when f
   })
 
   assert.equal(report.rebalancePlan.required, true)
-  assert.equal(report.rebalancePlan.recommendedTrimUsd, 720)
-  assert.equal(report.rebalancePlan.recommendedTrimRawUnits, '2700000000000')
+  // 100% in one token against a 40% cap: sell 60% of $2,400, plus the 1% margin
+  assert.equal(report.rebalancePlan.recommendedTrimUsd, 1464)
+  assert.equal(report.rebalancePlan.recommendedTrimRawUnits, '5490000000000')
   assert.equal(report.rebalancePlan.tranchePlan.strategy, 'LIQUIDITY_BOUNDED_TWAP_TRANCHE')
   assert.ok(report.rebalancePlan.tranchePlan.requiredTranches >= 3)
-  assert.ok(report.rebalancePlan.tranchePlan.tranche1Usd < 720)
+  assert.ok(report.rebalancePlan.tranchePlan.tranche1Usd < 1464)
   assert.ok(report.rebalancePlan.tranchePlan.tranche1RawUnits && BigInt(report.rebalancePlan.tranchePlan.tranche1RawUnits) > 0n)
 })
 

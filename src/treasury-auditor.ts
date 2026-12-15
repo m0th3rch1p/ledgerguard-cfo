@@ -3,18 +3,21 @@ import {
   buildCanonicalMemoV2,
   type ResolvedSquadsInfo,
   resolveSquadsMultisigOrVault,
+  rpcCandidatesFor,
 } from './squads-proposal.ts'
 
 export interface GroundedMetric<T> {
   value: T | null
   source: string
   fetchedAt: string
-  status: 'grounded' | 'unavailable'
+  /** 'partial' means the value is real but leaves out something we could not read. */
+  status: 'grounded' | 'partial' | 'unavailable'
 }
 
 export interface ExitDepthScenario {
   orderUsd: number
   verdict: 'LIQUID' | 'SLIPPAGE_WARNING' | 'ILLIQUID_TRAP' | 'UNAVAILABLE'
+  /** What the sale really loses: 1 - USDC received / CoinGecko value. Not Jupiter's own priceImpactPct. */
   priceImpactPct: number | null
   outUsdc: number | null
   source: string
@@ -83,11 +86,38 @@ export interface EnrichedHolding {
   transferFeeBps: number | null
 }
 
+export interface PolicyBreach {
+  rule: 'stable_reserve' | 'single_asset' | 'runway'
+  actual: number
+  limit: number
+  detail: string
+}
+
+/** Thrown for accounts that belong to some other program, such as a sysvar or a token mint. */
+export class NotATreasuryError extends Error {
+  constructor(address: string) {
+    super('Not a Squads treasury: ' + address + ' is neither a Squads v4 multisig nor a wallet')
+    this.name = 'NotATreasuryError'
+  }
+}
+
 export interface TreasuryAuditReport {
   wallet: string
   squads: ResolvedSquadsInfo
   mode: 'analyst_live' | 'demo_fallback'
-  overallVerdict: 'HEALTHY' | 'CONCENTRATED' | 'CRITICAL' | 'REBALANCE_REQUIRED'
+  /**
+   * Whether the figures a rebalance depends on are known: every balance, every price, and so the
+   * concentration and stablecoin ratio. Burn, runway, PnL and exit value are not part of it, because
+   * a new treasury has no history yet and must still be protected.
+   */
+  coverage: 'complete' | 'partial' | 'unavailable'
+  coverageGaps: string[]
+  /** Held tokens that two CoinGecko endpoints agree have no price, and that have no pool. Counted as $0. */
+  tokensWithoutMarket: string[]
+  /** Empty unless coverage is complete. */
+  policyBreaches: PolicyBreach[]
+  /** UNVERIFIED when coverage is not complete, or when there is nothing to assess. */
+  overallVerdict: 'HEALTHY' | 'CONCENTRATED' | 'CRITICAL' | 'REBALANCE_REQUIRED' | 'UNVERIFIED'
   totalUsd: GroundedMetric<number>
   realizableExitNavUsd: GroundedMetric<number>
   liquidityHaircutBps: GroundedMetric<number>
@@ -99,12 +129,16 @@ export interface TreasuryAuditReport {
   burnRate30dUsd: GroundedMetric<number>
   dailyBurnUsd: GroundedMetric<number>
   runwayDays: GroundedMetric<number>
+  /** Why runwayDays is empty, or what it leaves out. */
+  runwayNote: string
   splTransfers30d: {
     windowDays: number
     inCount: number
     outCount: number
     uniqueTxCount: number
-    nativeSolSignaturesSampled: number
+    swapTxCount: number
+    /** Days of activity we could find, up to the window. Null when no source could say. */
+    historyDays: number | null
     note: string
   }
   xStocksPositions: Array<{
@@ -163,6 +197,16 @@ const STABLECOIN_MINTS = new Set([
 
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 const WSOL_MINT = 'So11111111111111111111111111111111111111112'
+/** Positions below this are not worth a Jupiter quote; they are valued at CoinGecko spot. */
+const MIN_EXIT_QUOTE_USD = 1
+const REBALANCE_MARGIN_PCT = 1
+/** CoinGecko allows at most 30 days between from and to. */
+const TRANSFER_WINDOW_DAYS = 29
+const TRANSFER_PAGES = 5
+const BALANCE_PAGES = 3
+/** Below this a burn rate says more about the first few payments than about the treasury. */
+const MIN_HISTORY_DAYS = 14
+const SIGNATURE_LIMIT = 1000
 const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 
 /** Known Solana DEX global PDA signer authorities (zero-data System-owned PDAs that own Raydium/Meteora/Kamino LP token vaults) */
@@ -252,12 +296,12 @@ function asNum(v: unknown): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-function grounded<T>(value: T | null, source: string, now: string): GroundedMetric<T> {
+function grounded<T>(value: T | null, source: string, now: string, partial = false): GroundedMetric<T> {
   return {
     value,
     source,
     fetchedAt: now,
-    status: value !== null ? 'grounded' : 'unavailable',
+    status: value === null ? 'unavailable' : partial ? 'partial' : 'grounded',
   }
 }
 
@@ -529,7 +573,7 @@ export async function quoteJupiterSwapV2ToUsdc(params: {
   inputMint: string
   rawUnits: bigint
   jupiterApiKey?: string
-}): Promise<{ outUsdc: number; priceImpactPct: number | null; source: string } | null> {
+}): Promise<{ outUsdc: number; source: string } | null> {
   if (params.rawUnits <= 0n) return null
   const mint = params.inputMint === '11111111111111111111111111111111' ? WSOL_MINT : params.inputMint
   if (STABLECOIN_MINTS.has(mint)) return null
@@ -542,12 +586,7 @@ export async function quoteJupiterSwapV2ToUsdc(params: {
   const url = `https://api.jup.ag/swap/v2/order?inputMint=${encodeURIComponent(mint)}&outputMint=${USDC_MINT}&amount=${params.rawUnits.toString()}`
   const jup = await fetchJson(url, { headers })
   if (jup && jup.outAmount) {
-    const outUsdc = Math.round((Number(jup.outAmount) / 1e6) * 100) / 100
-    const pi = asNum(jup.priceImpactPct)
-    // Jupiter Swap V2 priceImpactPct is returned as a decimal fraction (e.g. -0.00093 = 0.09%) or percent; normalize cleanly
-    const impactPct =
-      pi !== null ? Math.round(Math.abs(pi <= 1 && pi >= -1 ? pi * 100 : pi) * 100) / 100 : null
-    return { outUsdc, priceImpactPct: impactPct, source: 'api.jup.ag/swap/v2/order' }
+    return { outUsdc: Math.round((Number(jup.outAmount) / 1e6) * 100) / 100, source: 'api.jup.ag/swap/v2/order' }
   }
   return null
 }
@@ -590,11 +629,7 @@ export async function simulateExitDepth(params: {
       })
       if (q) {
         outUsdc = q.outUsdc
-        // Effective haircut relative to nominal order size if priceImpactPct wasn't supplied
-        impactPct =
-          q.priceImpactPct !== null
-            ? q.priceImpactPct
-            : Math.round(Math.max(0, ((orderUsd - q.outUsdc) / orderUsd) * 100) * 100) / 100
+        impactPct = Math.round(Math.max(0, (1 - q.outUsdc / orderUsd) * 100) * 100) / 100
         source = q.source
       }
     }
@@ -641,7 +676,13 @@ export function scoreTreasuryDeterministically(params: {
   realizedPnlUsd: number | null
   unrealizedPnlUsd: number | null
   burnRate30dUsd?: number | null
+  burnPartial?: boolean
+  runwayNote?: string
   splTransfers30d?: TreasuryAuditReport['splTransfers30d']
+  /** False when no source could list the holdings. */
+  balancesRead?: boolean
+  coverageGaps?: string[]
+  tokensWithoutMarket?: string[]
   mode: 'analyst_live' | 'demo_fallback'
   endpointsUsed: string[]
   nowIso?: string
@@ -660,7 +701,16 @@ export function scoreTreasuryDeterministically(params: {
     staleTransactionIndex: null,
   }
 
-  const nominalTotal = Math.round(params.holdings.reduce((s, h) => s + (h.valueUsd ?? 0), 0) * 100) / 100
+  const coverageGaps = [
+    ...(params.coverageGaps ?? []),
+    ...params.holdings.filter((h) => h.valueUsd === null).map((h) => `${h.symbol} (${h.mint}) has no price`),
+  ]
+  const coverage: TreasuryAuditReport['coverage'] =
+    params.balancesRead === false ? 'unavailable' : coverageGaps.length > 0 ? 'partial' : 'complete'
+
+  // Shares use the exact sum. Dividing by a total already rounded to cents can give more than 100%.
+  const exactTotal = params.holdings.reduce((s, h) => s + (h.valueUsd ?? 0), 0)
+  const nominalTotal = Math.round(exactTotal * 100) / 100
   let realizableTotal = 0
   let stableUsd = 0
   let maxShare = 0
@@ -671,8 +721,8 @@ export function scoreTreasuryDeterministically(params: {
 
   const enriched: EnrichedHolding[] = params.holdings
     .map((h) => {
-      const isStablecoin =
-        STABLECOIN_MINTS.has(h.mint) || ['USDC', 'USDT', 'PYUSD', 'USDS'].includes(h.symbol.toUpperCase())
+      // By mint only: anyone can name a token "USDC".
+      const isStablecoin = STABLECOIN_MINTS.has(h.mint)
       const nom = h.valueUsd
       const exitUsd =
         h.realizableExitUsd !== undefined && h.realizableExitUsd !== null
@@ -681,7 +731,7 @@ export function scoreTreasuryDeterministically(params: {
             ? nom
             : null
       if (exitUsd !== null) realizableTotal += exitUsd
-      const sharePct = nominalTotal > 0 && nom !== null ? Math.round((nom / nominalTotal) * 10000) / 100 : null
+      const sharePct = exactTotal > 0 && nom !== null ? Math.min(100, Math.round((nom / exactTotal) * 10000) / 100) : null
       const haircutPct =
         nom !== null && nom > 0 && exitUsd !== null
           ? Math.round(Math.max(0, ((nom - exitUsd) / nom) * 100) * 100) / 100
@@ -736,17 +786,49 @@ export function scoreTreasuryDeterministically(params: {
   realizableTotal = Math.round(realizableTotal * 100) / 100
   const haircutBps =
     nominalTotal > 0 ? Math.max(0, Math.round(((nominalTotal - realizableTotal) / nominalTotal) * 10000)) : 0
-  const stableRatio = nominalTotal > 0 ? Math.round((stableUsd / nominalTotal) * 10000) / 100 : null
+  const stableRatio = exactTotal > 0 ? Math.min(100, Math.round((stableUsd / exactTotal) * 10000) / 100) : null
 
   // Runway calculation from 30-day trailing burn rate
   const burn30 = params.burnRate30dUsd ?? null
   const dailyBurn = burn30 !== null && burn30 > 0 ? Math.round((burn30 / 30) * 100) / 100 : null
-  const runwayDays = dailyBurn !== null && dailyBurn > 0 ? Math.round((stableUsd / dailyBurn) * 10) / 10 : null
+  const runwayDays =
+    coverage !== 'unavailable' && dailyBurn !== null ? Math.round((stableUsd / dailyBurn) * 10) / 10 : null
+  const runwayNote =
+    params.runwayNote ?? (burn30 === 0 ? 'No stablecoin spending in the window, so there is no burn rate to divide by' : '')
+
+  const policyBreaches: PolicyBreach[] = []
+  if (coverage === 'complete') {
+    if (stableRatio !== null && stableRatio < policy.targetStablePct) {
+      policyBreaches.push({
+        rule: 'stable_reserve',
+        actual: stableRatio,
+        limit: policy.targetStablePct,
+        detail: `Stablecoins are ${stableRatio}% of the treasury, below the ${policy.targetStablePct}% minimum`,
+      })
+    }
+    for (const h of enriched) {
+      if (h.isStablecoin || h.sharePct === null || h.sharePct <= policy.maxSingleAssetPct) continue
+      policyBreaches.push({
+        rule: 'single_asset',
+        actual: h.sharePct,
+        limit: policy.maxSingleAssetPct,
+        detail: `${h.symbol} is ${h.sharePct}% of the treasury, above the ${policy.maxSingleAssetPct}% limit`,
+      })
+    }
+    if (runwayDays !== null && !params.burnPartial && runwayDays < policy.minRunwayDays) {
+      policyBreaches.push({
+        rule: 'runway',
+        actual: runwayDays,
+        limit: policy.minRunwayDays,
+        detail: `Stablecoin runway is ${runwayDays} days, below the ${policy.minRunwayDays}-day minimum`,
+      })
+    }
+  }
 
   const recommendations: string[] = []
   if (stableRatio !== null && stableRatio < policy.targetStablePct) {
     recommendations.push(
-      `Treasury runway alert: only ${stableRatio.toFixed(1)}% in USD stablecoins ($${Math.round(stableUsd).toLocaleString()}). Propose Squads v4 rebalance into >=${policy.targetStablePct}% USDC.`,
+      `Stablecoin reserve alert: only ${stableRatio.toFixed(1)}% in USD stablecoins ($${Math.round(stableUsd).toLocaleString()}). Propose Squads v4 rebalance into >=${policy.targetStablePct}% USDC.`,
     )
     memoFlags.push(`STABLE<${policy.targetStablePct}%`)
   }
@@ -759,14 +841,19 @@ export function scoreTreasuryDeterministically(params: {
   if (freezeActiveCount > 0) memoFlags.push(`FREEZE_AUTH:${freezeActiveCount}`)
   if (xStocksPositions.length > 0) memoFlags.push(`XSTOCK_DRIP:${xStocksPositions.length}`)
   if (runwayDays !== null && runwayDays < policy.minRunwayDays) {
-    recommendations.push(`Stablecoin runway is ${runwayDays} days at current $${dailyBurn}/day 30d burn rate (policy floor: ${policy.minRunwayDays}d).`)
+    recommendations.push(`Stablecoin runway is ${runwayDays} days at current $${dailyBurn}/day 30d burn rate (policy floor: ${policy.minRunwayDays}d).${params.burnPartial ? ' Some transfers could not be read.' : ''}`)
     memoFlags.push(`RUNWAY<${policy.minRunwayDays}D`)
   }
 
   let overallVerdict: TreasuryAuditReport['overallVerdict'] = 'HEALTHY'
-  if ((stableRatio !== null && stableRatio < Math.min(15, policy.targetStablePct / 2)) || (maxShare > 75 && enriched[0] && !enriched[0].isStablecoin)) {
+  if (coverage !== 'complete' || nominalTotal <= 0) {
+    overallVerdict = 'UNVERIFIED'
+  } else if (
+    (stableRatio !== null && stableRatio < Math.min(15, policy.targetStablePct / 2)) ||
+    (maxShare > Math.max(75, policy.maxSingleAssetPct) && enriched[0] && !enriched[0].isStablecoin)
+  ) {
     overallVerdict = squads.isSquadsMultisig ? 'REBALANCE_REQUIRED' : 'CRITICAL'
-  } else if ((stableRatio !== null && stableRatio < policy.targetStablePct) || riskyPositions.length > 0 || haircutBps > policy.maxSwapHaircutBps) {
+  } else if ((stableRatio !== null && stableRatio < policy.targetStablePct) || riskyPositions.length > 0 || policyBreaches.length > 0 || haircutBps > policy.maxSwapHaircutBps) {
     overallVerdict = 'CONCENTRATED'
   }
 
@@ -777,14 +864,26 @@ export function scoreTreasuryDeterministically(params: {
       ? Math.max(0, Math.round((nominalTotal * (targetStablePct / 100) - stableUsd) * 100) / 100)
       : 0
   const topVolatile = enriched.find((h) => !h.isStablecoin && (h.nominalValueUsd ?? 0) > 0) || null
-  const recommendedTrimUsd = topVolatile
-    ? Math.round(
-        Math.min(
-          usdcDeficitUsd || Math.round((topVolatile.nominalValueUsd ?? 0) * 0.25),
-          topVolatile.nominalValueUsd ?? 0,
-        ) * 100,
-      ) / 100
-    : 0
+  // Sell enough to cure every breach at once. The margin keeps slippage and small price moves from
+  // leaving the treasury a fraction short, which would trigger another proposal.
+  const required = policyBreaches.length > 0
+  const excessUsd =
+    topVolatile && (topVolatile.sharePct ?? 0) > policy.maxSingleAssetPct
+      ? (topVolatile.nominalValueUsd ?? 0) - (exactTotal * policy.maxSingleAssetPct) / 100
+      : 0
+  const runwayDeficitUsd =
+    dailyBurn !== null && policyBreaches.some((b) => b.rule === 'runway')
+      ? Math.max(0, policy.minRunwayDays * dailyBurn - stableUsd)
+      : 0
+  const recommendedTrimUsd =
+    required && topVolatile
+      ? Math.round(
+          Math.min(
+            Math.max(usdcDeficitUsd, excessUsd, runwayDeficitUsd) + (exactTotal * REBALANCE_MARGIN_PCT) / 100,
+            topVolatile.nominalValueUsd ?? 0,
+          ) * 100,
+        ) / 100
+      : 0
   const recommendedTrimRawUnits = topVolatile
     ? computeRawUnitsForUsdTrim({
         balance: topVolatile.balance,
@@ -795,7 +894,6 @@ export function scoreTreasuryDeterministically(params: {
       })
     : null
 
-  const required = usdcDeficitUsd > 0 || overallVerdict === 'CRITICAL' || overallVerdict === 'REBALANCE_REQUIRED'
   const topHaircutBps =
     topVolatile && topVolatile.haircutPct !== null ? Math.round(topVolatile.haircutPct * 100) : haircutBps
   const trimFractionOfBag =
@@ -830,7 +928,9 @@ export function scoreTreasuryDeterministically(params: {
     }
   }
 
-  if (recommendations.length === 0) {
+  if (coverage !== 'complete') {
+    recommendations.push(`Not assessed against the policy: ${coverageGaps.join('; ') || 'balances could not be read'}.`)
+  } else if (recommendations.length === 0) {
     recommendations.push('Vault reserves, liquidity haircut, and diversification sit within institutional guardrails.')
   }
 
@@ -863,6 +963,7 @@ export function scoreTreasuryDeterministically(params: {
     haircutBps,
     stableRatio,
     maxShare,
+    coverage,
     burn30,
     runwayDays,
     holdingsCount: enriched.length,
@@ -885,6 +986,12 @@ export function scoreTreasuryDeterministically(params: {
     params.endpointsUsed.find((e) => e.includes('coingecko') || e.includes('geckoterminal')) ||
     params.endpointsUsed[0] ||
     'pro-api.coingecko.com/api/v3/onchain/wallets/balances'
+  const exitSources = enriched.filter((h) => (h.nominalValueUsd ?? 0) > 0).map((h) => h.exitQuoteSource)
+  const exitSrc = Array.from(new Set(exitSources)).join(' + ') || primarySrc
+  const exitPartial =
+    coverage === 'partial' ||
+    enriched.some((h) => !h.isStablecoin && h.exitQuoteSource === 'coingecko_spot' && (h.nominalValueUsd ?? 0) >= MIN_EXIT_QUOTE_USD)
+  const known = <T>(v: T): T | null => (coverage === 'unavailable' ? null : v)
   const xferSrc = 'pro-api.coingecko.com/api/v3/onchain/networks/solana/wallets/transfers'
 
   return {
@@ -892,24 +999,30 @@ export function scoreTreasuryDeterministically(params: {
     squads,
     mode: params.mode,
     overallVerdict,
-    totalUsd: grounded(nominalTotal, primarySrc, now),
-    realizableExitNavUsd: grounded(realizableTotal, 'api.jup.ag/swap/v2/order+coingecko', now),
-    liquidityHaircutBps: grounded(haircutBps, 'api.jup.ag/swap/v2/order+coingecko', now),
-    stablecoinRatioPct: grounded(stableRatio, primarySrc, now),
-    topHoldingConcentrationPct: grounded(nominalTotal > 0 ? maxShare : null, primarySrc, now),
+    coverage,
+    coverageGaps,
+    tokensWithoutMarket: params.tokensWithoutMarket ?? [],
+    policyBreaches,
+    totalUsd: grounded(known(nominalTotal), primarySrc, now, coverage === 'partial'),
+    realizableExitNavUsd: grounded(known(realizableTotal), exitSrc, now, exitPartial),
+    liquidityHaircutBps: grounded(known(haircutBps), exitSrc, now, exitPartial),
+    stablecoinRatioPct: grounded(stableRatio, primarySrc, now, coverage === 'partial'),
+    topHoldingConcentrationPct: grounded(exactTotal > 0 ? maxShare : null, primarySrc, now, coverage === 'partial'),
     holdingsCount: enriched.length,
     realizedPnlUsd: grounded(params.realizedPnlUsd, 'pro-api.coingecko.com/api/v3/onchain/wallets/pnl', now),
     unrealizedPnlUsd: grounded(params.unrealizedPnlUsd, 'pro-api.coingecko.com/api/v3/onchain/wallets/pnl', now),
-    burnRate30dUsd: grounded(burn30, xferSrc, now),
-    dailyBurnUsd: grounded(dailyBurn, xferSrc, now),
-    runwayDays: grounded(runwayDays, xferSrc, now),
+    burnRate30dUsd: grounded(burn30, xferSrc, now, params.burnPartial),
+    dailyBurnUsd: grounded(dailyBurn, xferSrc, now, params.burnPartial),
+    runwayDays: grounded(runwayDays, xferSrc, now, params.burnPartial || coverage === 'partial'),
+    runwayNote,
     splTransfers30d: params.splTransfers30d || {
       windowDays: 30,
       inCount: 0,
       outCount: 0,
       uniqueTxCount: 0,
-      nativeSolSignaturesSampled: 0,
-      note: 'SPL token transfers via CoinGecko Dec 1 /transfers (paired 30d window); native SOL tx activity sampled via Solana RPC.',
+      swapTxCount: 0,
+      historyDays: null,
+      note: 'Transfers were not read',
     },
     xStocksPositions,
     policy,
@@ -1095,10 +1208,11 @@ export async function auditSolanaToken(params: {
     top10HolderPct: grounded(top10, holdersRes.data ? holdersRes.source : infoRes.source, now),
     poolVaultsExcludedCount,
     gtScore: grounded(gtScore, infoRes.source, now),
-    mintAuthority: grounded(rpcAuth.ok ? rpcAuth.mintAuthority : null, 'solana-rpc:getAccountInfo', now),
-    freezeAuthority: grounded(rpcAuth.ok ? rpcAuth.freezeAuthority : null, 'solana-rpc:getAccountInfo', now),
-    permanentDelegate: grounded(rpcAuth.ok ? rpcAuth.permanentDelegate : null, 'solana-rpc:token2022', now),
-    transferFeeBps: grounded(rpcAuth.ok ? rpcAuth.transferFeeBps : null, 'solana-rpc:token2022', now),
+    // On chain, a revoked authority is null. That is an answer, not a failed lookup.
+    mintAuthority: grounded(rpcAuth.ok ? (rpcAuth.mintAuthority ?? 'revoked') : null, 'solana-rpc:getAccountInfo', now),
+    freezeAuthority: grounded(rpcAuth.ok ? (rpcAuth.freezeAuthority ?? 'revoked') : null, 'solana-rpc:getAccountInfo', now),
+    permanentDelegate: grounded(rpcAuth.ok ? (rpcAuth.permanentDelegate ?? 'none') : null, 'solana-rpc:token2022', now),
+    transferFeeBps: grounded(rpcAuth.ok ? (rpcAuth.transferFeeBps ?? 0) : null, 'solana-rpc:token2022', now),
     xStocksScaledUiMultiplier: grounded(
       rpcAuth.ok ? rpcAuth.scaledUiAmountMultiplier : null,
       'solana-rpc:scaledUiAmountConfig',
@@ -1113,8 +1227,237 @@ export async function auditSolanaToken(params: {
   }
 }
 
+interface HoldingRow {
+  mint: string
+  symbol: string
+  balance: number
+  balanceRaw: string | null
+  decimals: number | null
+  priceUsd: number | null
+  valueUsd: number | null
+  reserveUsd: number | null
+}
+
+/** Parses one CoinGecko balance row. Returns null when the balance itself can't be read. */
+function parseBalanceRow(r: any): HoldingRow | null {
+  const a = r?.attributes || r || {}
+  const decimals = asNum(a.decimals)
+  const rawStr = /^\d+$/.test(String(a.balance_raw ?? '').trim()) ? String(a.balance_raw).trim() : null
+  const balance =
+    asNum(a.balance ?? a.amount) ?? (rawStr !== null && decimals !== null ? Number(rawStr) / 10 ** decimals : null)
+  if (balance === null) return null
+  const rawMint = String(a.token_address || a.contract_address || a.mint_address || a.address || '')
+  const isNativeSol = a.token_type === 'native' || rawMint === '11111111111111111111111111111111' || rawMint === ''
+  const priceUsd = asNum(a.price_usd)
+  return {
+    mint: isNativeSol ? WSOL_MINT : rawMint,
+    symbol: String(a.symbol || a.token_symbol || (isNativeSol ? 'SOL' : 'SPL')).toUpperCase(),
+    balance,
+    balanceRaw: rawStr,
+    decimals,
+    priceUsd,
+    valueUsd: asNum(a.value_usd ?? a.usd_value) ?? (priceUsd !== null ? priceUsd * balance : null),
+    reserveUsd: asNum(a.total_reserve_in_usd ?? a.reserve_in_usd),
+  }
+}
+
+interface HoldingsResult {
+  read: boolean
+  livePro: boolean
+  holdings: HoldingRow[]
+  gaps: string[]
+  withoutMarket: string[]
+  sources: string[]
+}
+
+/** Lists what the vault holds, and says what is missing instead of counting it as zero. */
+async function fetchHoldings(key: string, vault: string, rpcUrl: string): Promise<HoldingsResult> {
+  const gaps: string[] = []
+  const withoutMarket: string[] = []
+  const sources: string[] = []
+  const rows: any[] = []
+  let livePro = false
+  let total: number | null = null
+
+  for (let page = 1; page <= BALANCE_PAGES; page++) {
+    const res = await cgGet(key, `/onchain/wallets/${vault}/balances?networks=solana&per_page=100${page > 1 ? `&page=${page}` : ''}`)
+    const attr = res.data?.data?.attributes
+    if (!Array.isArray(attr?.balances)) break
+    if (page === 1) sources.push(res.source)
+    livePro = res.livePro
+    total = asNum(attr.total_holdings)
+    rows.push(...attr.balances)
+    if (attr.balances.length < 100) break
+  }
+
+  if (sources.length === 0) {
+    // Without the Wallets API only native SOL can be read, so the treasury can't be assessed.
+    try {
+      const lamports = await new Connection(rpcUrl, 'confirmed').getBalance(new PublicKey(vault))
+      const gt = await fetchJson(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${WSOL_MINT}`)
+      const price = asNum(gt?.data?.attributes?.price_usd)
+      const balance = lamports / 1e9
+      return {
+        read: true,
+        livePro: false,
+        holdings: [
+          {
+            mint: WSOL_MINT,
+            symbol: 'SOL',
+            balance,
+            balanceRaw: String(lamports),
+            decimals: 9,
+            priceUsd: price,
+            valueUsd: price !== null ? price * balance : null,
+            reserveUsd: asNum(gt?.data?.attributes?.total_reserve_in_usd),
+          },
+        ],
+        gaps: [
+          key
+            ? 'CoinGecko /balances did not answer, so only native SOL was read'
+            : 'Only native SOL was read: token balances need COINGECKO_PRO_API_KEY (Analyst plan)',
+        ],
+        withoutMarket,
+        sources: ['solana-rpc:getBalance', 'api.geckoterminal.com/api/v2/networks/solana/tokens/' + WSOL_MINT],
+      }
+    } catch {
+      return { read: false, livePro: false, holdings: [], gaps: ['No source could read the balances'], withoutMarket, sources }
+    }
+  }
+
+  if (total !== null && total > rows.length) gaps.push(`${total - rows.length} of ${total} holdings were not returned`)
+
+  const holdings: HoldingRow[] = []
+  const unpriced: HoldingRow[] = []
+  for (const row of rows) {
+    const h = parseBalanceRow(row)
+    if (!h) gaps.push(`The balance of ${String(row?.symbol || row?.address || 'a token')} could not be read`)
+    else if (h.balance > 0) (h.valueUsd === null ? unpriced : holdings).push(h)
+  }
+
+  if (unpriced.length > 0) {
+    // Ask a second endpoint before deciding a token has no price.
+    const csv = unpriced.slice(0, 50).map((h) => h.mint).join(',')
+    const px = await cgGet(
+      key,
+      `/simple/token_price/solana?contract_addresses=${encodeURIComponent(csv)}&vs_currencies=usd`,
+      `https://api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses=${encodeURIComponent(csv)}&vs_currencies=usd`,
+    )
+    if (px.data) sources.push(px.source)
+    unpriced.forEach((h, i) => {
+      const usd = asNum(px.data?.[h.mint]?.usd)
+      if (usd !== null) {
+        holdings.push({ ...h, priceUsd: usd, valueUsd: usd * h.balance })
+      } else if (px.data && i < 50 && !h.reserveUsd && !STABLECOIN_MINTS.has(h.mint) && h.mint !== WSOL_MINT) {
+        withoutMarket.push(h.symbol + ' (' + h.mint + ')')
+      } else {
+        holdings.push(h) // stays unpriced, which makes coverage partial
+      }
+    })
+  }
+  return { read: true, livePro, holdings, gaps, withoutMarket, sources }
+}
+
+/**
+ * Stablecoin spending from CoinGecko transfer rows, grouped by transaction.
+ * If one token leaves and another arrives in the same transaction, it is a swap and not spending.
+ * Deposits in other transactions are not netted off, so the burn rate errs on the high side.
+ */
+export function summarizeStablecoinBurn(rows: any[]): {
+  burnUsd: number
+  swapTxCount: number
+  txCount: number
+  inCount: number
+  outCount: number
+  unreadable: number
+} {
+  const byTx = new Map<string, Map<string, number>>()
+  let inCount = 0
+  let outCount = 0
+  let unreadable = 0
+  for (const row of rows) {
+    const a = row?.attributes || {}
+    const mint = String(a.token_address || '')
+    const isOut = String(a.direction || '').toLowerCase() === 'out'
+    if (isOut) outCount++
+    else inCount++
+    const raw = asNum(a.amount_raw)
+    const decimals = asNum(a.decimals)
+    let amount = asNum(a.amount) ?? (raw !== null && decimals !== null ? raw / 10 ** decimals : null)
+    if (amount === null) {
+      if (STABLECOIN_MINTS.has(mint)) {
+        unreadable++
+        continue
+      }
+      amount = raw ?? 1 // only the direction matters for other tokens
+    }
+    const tx = String(a.tx_hash || row?.id || '')
+    const net = byTx.get(tx) ?? new Map<string, number>()
+    net.set(mint, (net.get(mint) ?? 0) + (isOut ? -amount : amount))
+    byTx.set(tx, net)
+  }
+
+  let burnUsd = 0
+  let swapTxCount = 0
+  for (const net of byTx.values()) {
+    const moves = Array.from(net.values())
+    if (moves.some((v) => v < 0) && moves.some((v) => v > 0)) {
+      swapTxCount++
+      continue
+    }
+    for (const [mint, v] of net) if (v < 0 && STABLECOIN_MINTS.has(mint)) burnUsd -= v
+  }
+  return { burnUsd: Math.round(burnUsd * 100) / 100, swapTxCount, txCount: byTx.size, inCount, outCount, unreadable }
+}
+
+/**
+ * Days of vault activity we can show, capped at the transfer window. Null when no RPC answers.
+ * Some public RPCs keep only a day or two of signatures, so one short answer is not proof of a young
+ * vault: keep asking until one covers the window, and take the longest.
+ */
+async function fetchHistoryDays(vault: string, rpcUrl: string, nowSec: number): Promise<number | null> {
+  let longest: number | null = null
+  for (const url of rpcCandidatesFor(rpcUrl)) {
+    const res = await fetchJson(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getSignaturesForAddress',
+        params: [vault, { limit: SIGNATURE_LIMIT }],
+      }),
+    })
+    if (!Array.isArray(res?.result)) continue
+    longest = Math.max(longest ?? 0, daysSince(asNum(res.result[res.result.length - 1]?.blockTime), nowSec))
+    if (longest >= TRANSFER_WINDOW_DAYS) break
+  }
+  return longest
+}
+
+function daysSince(unixSec: number | null, nowSec: number): number {
+  return unixSec === null ? 0 : Math.min(TRANSFER_WINDOW_DAYS, Math.floor(((nowSec - unixSec) / 86_400) * 10) / 10)
+}
+
+async function fetchTransfers(key: string, vault: string, toUnix: number) {
+  const base = `/onchain/networks/solana/wallets/${vault}/transfers?from=${toUnix - TRANSFER_WINDOW_DAYS * 86_400}&to=${toUnix}&per_page=300`
+  const rows: any[] = []
+  let cursor: string | null = null
+  let source = ''
+  for (let page = 0; page < TRANSFER_PAGES; page++) {
+    const res = await cgGet(key, cursor ? base + '&cursor=' + encodeURIComponent(cursor) : base)
+    if (!Array.isArray(res.data?.data)) return page === 0 ? null : { rows, source, complete: false }
+    source = res.source
+    rows.push(...res.data.data)
+    cursor = typeof res.data.meta?.next_cursor === 'string' && res.data.meta.next_cursor ? res.data.meta.next_cursor : null
+    if (!cursor) return { rows, source, complete: true }
+  }
+  return { rows, source, complete: false }
+}
+
 export async function auditSolanaTreasury(params: {
   wallet: string
+  vaultIndex?: number
   proKey?: string
   rpcUrl?: string
   jupiterApiKey?: string
@@ -1123,118 +1466,46 @@ export async function auditSolanaTreasury(params: {
   const key = (params.proKey || '').trim()
   const rpcUrl = params.rpcUrl || 'https://solana-rpc.publicnode.com'
 
-  // Step 1: Detect Squads v4 Multisig PDA -> derive Vault 0 PDA automatically!
-  const squads = await resolveSquadsMultisigOrVault({ address: params.wallet, vaultIndex: 0, rpcUrl })
+  const squads = await resolveSquadsMultisigOrVault({ address: params.wallet, vaultIndex: params.vaultIndex ?? 0, rpcUrl })
+  if (squads.accountStatus === 'other_program') throw new NotATreasuryError(params.wallet)
+  if (squads.accountStatus === 'unreadable') {
+    // The address might be a multisig. Auditing it as a plain wallet would describe the wrong account.
+    return scoreTreasuryDeterministically({
+      wallet: params.wallet,
+      squads,
+      policy: params.policy,
+      holdings: [],
+      realizedPnlUsd: null,
+      unrealizedPnlUsd: null,
+      balancesRead: false,
+      coverageGaps: ['No Solana RPC could read this address'],
+      runwayNote: 'Not computed: the address could not be read',
+      mode: key ? 'analyst_live' : 'demo_fallback',
+      endpointsUsed: [],
+    })
+  }
   const targetVault = squads.vaultPda
 
-  // Paired 30-day integer UNIX timestamps for CoinGecko Dec 1 /transfers (avoids timezone ambiguity; <=30 days)
-  const toUnix = Math.floor(Date.now() / 1000)
-  const fromUnix = toUnix - 29 * 86_400
+  // Rounded to the minute so repeated audits can share CoinGecko's cached answer.
+  const nowSec = Math.floor(Date.now() / 1000)
+  const toUnix = nowSec - (nowSec % 60)
 
-  const [balRes, pnlRes, xferRes, sigsRes] = await Promise.all([
-    cgGet(key, `/onchain/wallets/${targetVault}/balances?networks=solana&per_page=100`),
+  const [held, pnlRes, transfers, signatureDays] = await Promise.all([
+    fetchHoldings(key, targetVault, rpcUrl),
     cgGet(key, `/onchain/wallets/${targetVault}/pnl?networks=solana`),
-    cgGet(
-      key,
-      `/onchain/networks/solana/wallets/${targetVault}/transfers?from=${fromUnix}&to=${toUnix}&per_page=100`,
-    ),
-    fetchJson(rpcUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'getSignaturesForAddress',
-        params: [targetVault, { limit: 20 }],
-      }),
-    }),
+    fetchTransfers(key, targetVault, toUnix),
+    fetchHistoryDays(targetVault, rpcUrl, nowSec),
   ])
 
   const endpointsUsed: string[] = []
   if (squads.isSquadsMultisig) endpointsUsed.push('solana-rpc:squads-v4-multisig-pda')
-
-  let rawHoldings: Array<{
-    mint: string
-    symbol: string
-    balance: number
-    balanceRaw: string | null
-    decimals: number | null
-    priceUsd: number | null
-    valueUsd: number | null
-    reserveUsd: number | null
-  }> = []
-
-  if (balRes.data) {
-    endpointsUsed.push(balRes.source)
-    const balAttr = balRes.data?.data?.attributes || balRes.data?.attributes || {}
-    const rows: any[] =
-      balAttr.balances ||
-      balRes.data?.data?.balances ||
-      balRes.data?.balances ||
-      (Array.isArray(balRes.data?.data) ? balRes.data.data : [])
-    rawHoldings = rows.map((r: any) => {
-      const a = r?.attributes || r || {}
-      const decimals = asNum(a.decimals)
-      const parsedBal = asNum(a.balance ?? a.amount)
-      const rawStr =
-        typeof a.balance_raw === 'string' && /^\d+$/.test(a.balance_raw.trim())
-          ? a.balance_raw.trim()
-          : typeof a.balance_raw === 'number' && Number.isSafeInteger(a.balance_raw)
-            ? String(a.balance_raw)
-            : null
-      const rawBalNum = asNum(a.balance_raw)
-      const rawMint = String(a.token_address || a.contract_address || a.mint_address || a.address || '')
-      const isNativeSol = a.token_type === 'native' || rawMint === '11111111111111111111111111111111' || rawMint === ''
-      return {
-        mint: isNativeSol ? WSOL_MINT : rawMint,
-        symbol: String(a.symbol || a.token_symbol || (isNativeSol ? 'SOL' : 'SPL')).toUpperCase(),
-        balance:
-          parsedBal !== null ? parsedBal : rawBalNum !== null && decimals && decimals > 0 ? rawBalNum / 10 ** decimals : 0,
-        balanceRaw: rawStr,
-        decimals,
-        priceUsd: asNum(a.price_usd),
-        valueUsd: asNum(a.value_usd ?? a.usd_value),
-        reserveUsd: asNum(a.total_reserve_in_usd ?? a.reserve_in_usd),
-      }
-    })
-  } else {
-    try {
-      const conn = new Connection(rpcUrl, 'confirmed')
-      const lamports = await conn.getBalance(new PublicKey(targetVault))
-      const solBal = lamports / 1e9
-      const gtSol = await fetchJson(
-        `https://api.geckoterminal.com/api/v2/networks/solana/tokens/${WSOL_MINT}`,
-      )
-      const solPrice = asNum(gtSol?.data?.attributes?.price_usd)
-      endpointsUsed.push('solana-rpc:getBalance', 'api.geckoterminal.com/api/v2/networks/solana/tokens/So111...1112')
-      rawHoldings = [
-        {
-          mint: WSOL_MINT,
-          symbol: 'SOL',
-          balance: Math.round(solBal * 10000) / 10000,
-          balanceRaw: String(lamports),
-          decimals: 9,
-          priceUsd: solPrice,
-          valueUsd: solPrice !== null ? Math.round(solBal * solPrice * 100) / 100 : null,
-          reserveUsd: 500_000_000,
-        },
-      ]
-    } catch {
-      // zero fabrication
-    }
-  }
-
-  // Price map for valuing 30-day SPL transfers
-  const priceByMint = new Map<string, number>()
-  for (const sm of STABLECOIN_MINTS) priceByMint.set(sm, 1.0)
-  for (const h of rawHoldings) {
-    if (h.mint && h.priceUsd && h.priceUsd > 0) priceByMint.set(h.mint, h.priceUsd)
-  }
+  endpointsUsed.push(...held.sources)
+  const rawHoldings = held.holdings
 
   // Step 2: Inspect top 5 non-stablecoin positions on Solana RPC (Token-2022 xStocks/freeze/delegate) + Jupiter Swap V2 exit haircut
   const sortedForEnrichment = [...rawHoldings].sort((a, b) => (b.valueUsd ?? 0) - (a.valueUsd ?? 0))
   const topVolatileMints = sortedForEnrichment
-    .filter((h) => !STABLECOIN_MINTS.has(h.mint) && (h.valueUsd ?? 0) >= 10)
+    .filter((h) => !STABLECOIN_MINTS.has(h.mint) && (h.valueUsd ?? 0) >= MIN_EXIT_QUOTE_USD)
     .slice(0, 5)
 
   const enrichmentMap = new Map<
@@ -1304,64 +1575,32 @@ export async function auditSolanaTreasury(params: {
   if (jupUsed) endpointsUsed.push('api.jup.ag/swap/v2/order')
   if (rpcInspected) endpointsUsed.push('solana-rpc:getAccountInfo(token2022/xStocks)')
 
-  // Step 3: 30-Day SPL Transfer Burn Rate & Runway (deduplicated on tx_hash + fallback pricing for fully depleted tokens!)
-  const xferRows: any[] = Array.isArray(xferRes.data?.data) ? xferRes.data.data : []
-  let inCount = 0
-  let outCount = 0
-  let burn30dUsd = 0
-  const seenOutTx = new Set<string>()
-  const uniqueTxs = new Set<string>()
-  if (xferRes.data) endpointsUsed.push(xferRes.source)
+  // Step 3: stablecoin burn and runway
+  const burn = transfers ? summarizeStablecoinBurn(transfers.rows) : null
+  const oldestTransfer = Math.min(
+    ...(transfers?.rows ?? []).map((r) => Date.parse(r?.attributes?.block_timestamp) / 1000).filter(Number.isFinite),
+  )
+  const historyDays = Number.isFinite(oldestTransfer)
+    ? Math.max(signatureDays ?? 0, daysSince(oldestTransfer, nowSec))
+    : signatureDays
+  if (transfers) endpointsUsed.push(transfers.source)
+  if (signatureDays !== null) endpointsUsed.push('solana-rpc:getSignaturesForAddress')
+  const burnPartial = transfers !== null && burn !== null && (!transfers.complete || burn.unreadable > 0)
 
-  // Batch-price any outgoing transfer mints no longer present in current holdings (e.g., fully spent SPL reserves)
-  const missingOutMints = new Set<string>()
-  for (const row of xferRows) {
-    const a = row?.attributes || {}
-    if (String(a.direction || '').toLowerCase() === 'out') {
-      const m = String(a.token_address || '')
-      if (m && isSolanaPubkey(m) && !priceByMint.has(m)) {
-        missingOutMints.add(m)
-      }
-    }
+  let burnRate30dUsd: number | null = null
+  let runwayNote: string
+  if (!burn) runwayNote = 'Transfers could not be read from CoinGecko'
+  else if (historyDays === null) runwayNote = 'The age of the vault could not be confirmed, so no burn rate is given'
+  else if (historyDays < MIN_HISTORY_DAYS) {
+    runwayNote = `Insufficient history (${Math.floor(historyDays)} days found, ${MIN_HISTORY_DAYS} needed)`
+  } else {
+    burnRate30dUsd = Math.round((burn.burnUsd / historyDays) * 30 * 100) / 100
+    runwayNote = burnPartial
+      ? 'Some transfers could not be read, so real spending may be higher'
+      : burn.burnUsd === 0
+        ? `No stablecoin spending in the last ${Math.floor(historyDays)} days, so there is no burn rate to divide by`
+        : `Stablecoin spending over ${Math.floor(historyDays)} days, excluding swaps`
   }
-  if (missingOutMints.size > 0) {
-    const csv = Array.from(missingOutMints).slice(0, 20).join(',')
-    const pxRes = await cgGet(
-      key,
-      `/simple/token_price/solana?contract_addresses=${encodeURIComponent(csv)}&vs_currencies=usd`,
-      `https://api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses=${encodeURIComponent(csv)}&vs_currencies=usd`,
-    )
-    if (pxRes.data && typeof pxRes.data === 'object') {
-      endpointsUsed.push(pxRes.source)
-      for (const [addr, obj] of Object.entries(pxRes.data as Record<string, any>)) {
-        const usd = asNum(obj?.usd)
-        if (usd !== null && usd > 0) priceByMint.set(addr, usd)
-      }
-    }
-  }
-
-  for (const row of xferRows) {
-    const a = row?.attributes || {}
-    const txHash = String(a.tx_hash || row?.id || '')
-    if (txHash) uniqueTxs.add(txHash)
-    const dir = String(a.direction || '').toLowerCase()
-    if (dir === 'in') {
-      inCount++
-    } else if (dir === 'out') {
-      outCount++
-      const mint = String(a.token_address || '')
-      const dedupeKey = `${txHash}:${mint}`
-      if (seenOutTx.has(dedupeKey)) continue
-      seenOutTx.add(dedupeKey)
-      const dec = asNum(a.decimals) ?? 6
-      const amt = asNum(a.amount) ?? (asNum(a.amount_raw) !== null ? Number(a.amount_raw) / 10 ** dec : 0)
-      const px = priceByMint.get(mint) ?? 0
-      if (amt > 0 && px > 0) {
-        burn30dUsd += amt * px
-      }
-    }
-  }
-  const nativeSigsCount = Array.isArray(sigsRes?.result) ? sigsRes.result.length : 0
 
   let realizedPnlUsd: number | null = null
   let unrealizedPnlUsd: number | null = null
@@ -1399,43 +1638,62 @@ export async function auditSolanaTreasury(params: {
     holdings: enrichedInputs,
     realizedPnlUsd,
     unrealizedPnlUsd,
-    burnRate30dUsd: xferRes.data ? Math.round(burn30dUsd * 100) / 100 : null,
+    burnRate30dUsd,
+    burnPartial,
+    runwayNote,
     splTransfers30d: {
-      windowDays: 30,
-      inCount,
-      outCount,
-      uniqueTxCount: uniqueTxs.size,
-      nativeSolSignaturesSampled: nativeSigsCount,
-      note: 'CoinGecko Dec 1 /transfers covers SPL token outflows over 30d (deduped by tx_hash); native SOL tx signatures sampled separately via Solana RPC.',
+      windowDays: TRANSFER_WINDOW_DAYS,
+      inCount: burn?.inCount ?? 0,
+      outCount: burn?.outCount ?? 0,
+      uniqueTxCount: burn?.txCount ?? 0,
+      swapTxCount: burn?.swapTxCount ?? 0,
+      historyDays,
+      note: !transfers
+        ? 'CoinGecko /transfers could not be read'
+        : (transfers.complete ? 'All' : 'Only the most recent') +
+          ' token transfers in the window, from CoinGecko /transfers. It does not cover native SOL, so a swap paid out in native SOL can look like spending.',
     },
-    mode: balRes.livePro ? 'analyst_live' : 'demo_fallback',
+    balancesRead: held.read,
+    coverageGaps: held.gaps,
+    tokensWithoutMarket: held.withoutMarket,
+    mode: held.livePro ? 'analyst_live' : 'demo_fallback',
     endpointsUsed,
   })
 
-  // Live Jupiter Swap V2 verification on Tranche 1 when liquidity-bounded tranche sizing triggers!
+  // Price the exact tranche we would sell
   const tp = report.rebalancePlan.tranchePlan
-  if (
-    report.rebalancePlan.required &&
-    report.rebalancePlan.primaryTrimMint &&
-    tp.tranche1RawUnits &&
-    /^\d+$/.test(tp.tranche1RawUnits) &&
-    tp.tranche1RawUnits !== '0'
-  ) {
+  if (report.rebalancePlan.required && report.rebalancePlan.primaryTrimMint && /^[1-9]\d*$/.test(tp.tranche1RawUnits ?? '')) {
     const t1Quote = await quoteJupiterSwapV2ToUsdc({
       inputMint: report.rebalancePlan.primaryTrimMint,
-      rawUnits: BigInt(tp.tranche1RawUnits),
+      rawUnits: BigInt(tp.tranche1RawUnits!),
       jupiterApiKey: params.jupiterApiKey,
     })
     if (t1Quote) {
       tp.tranche1OutUsdc = t1Quote.outUsdc
       tp.estimatedTranche1ImpactBps =
-        t1Quote.priceImpactPct !== null
-          ? Math.round(t1Quote.priceImpactPct * 100)
-          : tp.tranche1Usd > 0
-            ? Math.max(0, Math.round(((tp.tranche1Usd - t1Quote.outUsdc) / tp.tranche1Usd) * 10000))
-            : null
+        tp.tranche1Usd > 0 ? Math.max(0, Math.round((1 - t1Quote.outUsdc / tp.tranche1Usd) * 10000)) : null
     }
   }
 
   return report
+}
+
+/**
+ * What the proposal builder should sell. The amount is null when the policy is met or the audit is
+ * incomplete, so a healthy or unverified treasury never produces a sale.
+ */
+export function rebalanceDirectiveFrom(audit: TreasuryAuditReport) {
+  const plan = audit.rebalancePlan
+  return {
+    primaryTrimMint: plan.primaryTrimMint,
+    primaryTrimSymbol: plan.primaryTrimSymbol,
+    recommendedTrimUsd: plan.tranchePlan.tranche1Usd,
+    usdcDeficitUsd: plan.usdcDeficitUsd,
+    nominalNavUsd: audit.totalUsd.value ?? 0,
+    realizableExitNavUsd: audit.realizableExitNavUsd.value ?? audit.totalUsd.value ?? 0,
+    trimRawUnits: plan.required ? plan.tranchePlan.tranche1RawUnits : null,
+    trancheNumber: 1,
+    totalTranches: plan.tranchePlan.requiredTranches,
+    maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
+  }
 }
