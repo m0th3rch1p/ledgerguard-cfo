@@ -129,29 +129,54 @@ Set each one with `npx wrangler secret put <NAME>`. Without the `STATE` namespac
 
 ## Quick Start & 5-Tool MCP Configuration
 
-### 1. Run Deterministic Unit Tests (Offline, Zero Keys Required)
+**Prerequisites:** Node.js **22.9+** (tested on Node 24) and npm.
+
 ```bash
+git clone https://github.com/m0th3rch1p/ledgerguard-cfo.git
+cd ledgerguard-cfo
 npm install
+```
+
+No API keys are required for the offline tests or the Demo Mode CLI commands. To unlock full CoinGecko Analyst plans, copy the template first — the npm scripts load `.env` automatically if present, and `.env` is gitignored:
+
+```bash
+cp .env.example .env   # optionally add COINGECKO_PRO_API_KEY and JUPITER_API_KEY
+```
+
+### 1. Run Deterministic Unit Tests (47 Offline Tests — Zero Keys Required)
+```bash
 npm test
 npm run typecheck
 ```
 
-### 2. Run CLI, Live Devnet Squads Proof, or G4 WebSocket Sentinel
+### 2. Run CLI, Agent Dry-Run, Devnet Proof, or G4 WebSocket Sentinel
 ```bash
-cp .env.example .env
 # Audit a live Mainnet 2-of-3 Squads v4 Multisig PDA (auto-derives Vault 0 PDA + Jupiter Swap V2 exit haircut + TWAP tranches):
 npm run cli -- treasury DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT
 # Build an unsigned Squads v4 proposal (the proposer must be a member with Initiate permission; nothing is sent):
 npm run cli -- squads-propose DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT 14B7i1k6CooYuuG7pVXFyed7NqekyPmwoddC6r3A5y6i mainnet-beta
 # Audit regulated Token-2022 xStock (NVDAx) with live ScaledUiAmountConfig + 3-tier exit depth:
 npm run cli -- token Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh
+# One dry-run tick of the autonomous agent loop (audits and builds, but signs, sends, alerts and saves nothing):
+npm run agent -- --once --dry-run --wallet DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT
 # Optional live Devnet 2-of-3 Squads v4 + Negative Soundness Proof (requires Devnet SOL from faucet.solana.com):
-SOLANA_DEVNET_KEYPAIR_PATH=~/.config/solana/id.json node --experimental-strip-types scripts/prove-devnet-squads.ts
-# Continuous G4 WebSocket Sentinel (Analyst+):
+SOLANA_DEVNET_KEYPAIR_PATH=~/.config/solana/id.json node --env-file-if-exists=.env --experimental-strip-types scripts/prove-devnet-squads.ts
+# Optional continuous G4 WebSocket Sentinel (requires a CoinGecko Analyst key in .env):
 npm run watch:g4
 ```
 
-### 3. Connect MCP Clients (5 Tools)
+> Without `COINGECKO_PRO_API_KEY`, the CLI still works in Demo Mode on public endpoints. Token balances can be `partial` or `unverified`, and the audit refuses to propose a rebalance on incomplete figures.
+
+### 3. Verify the Live Deployment (No Install Required)
+```bash
+curl -s https://ledgerguard-mcp.binasta.workers.dev/health
+# Streamable HTTP MCP — tools/list smoke test:
+curl -s -X POST https://ledgerguard-mcp.binasta.workers.dev/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+### 4. Connect MCP Clients (5 Tools)
 **Claude Code (Native Remote HTTP):**
 ```bash
 claude mcp add --transport http ledgerguard-cfo https://ledgerguard-mcp.binasta.workers.dev/mcp
@@ -169,13 +194,13 @@ claude mcp add --transport http ledgerguard-cfo https://ledgerguard-mcp.binasta.
 }
 ```
 
-**Local Stdio MCP (Direct Node 22+):**
+**Local Stdio MCP (Direct Node 22.9+):** replace `/absolute/path/to/ledgerguard-cfo` with your clone path:
 ```json
 {
   "mcpServers": {
     "ledgerguard-cfo-local": {
       "command": "node",
-      "args": ["--experimental-strip-types", "/path/to/ledgerguard-mcp/src/mcp-server.ts"],
+      "args": ["--experimental-strip-types", "/absolute/path/to/ledgerguard-cfo/src/mcp-server.ts"],
       "env": {
         "COINGECKO_PRO_API_KEY": "YOUR_ANALYST_KEY"
       }

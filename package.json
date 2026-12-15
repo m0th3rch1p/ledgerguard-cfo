@@ -7,14 +7,17 @@
     "ledgerguard": "./src/cli.ts"
   },
   "scripts": {
-    "mcp": "node --experimental-strip-types src/mcp-server.ts",
-    "cli": "node --experimental-strip-types src/cli.ts",
+    "mcp": "node --env-file-if-exists=.env --experimental-strip-types src/mcp-server.ts",
+    "cli": "node --env-file-if-exists=.env --experimental-strip-types src/cli.ts",
     "agent": "node --env-file-if-exists=.env --experimental-strip-types src/agent-cli.ts",
-    "watch:g4": "node --experimental-strip-types src/g4-sentinel.ts",
+    "watch:g4": "node --env-file-if-exists=.env --experimental-strip-types src/g4-sentinel.ts",
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "worker:dev": "wrangler dev",
     "worker:deploy": "wrangler deploy"
+  },
+  "engines": {
+    "node": ">=22.9.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
