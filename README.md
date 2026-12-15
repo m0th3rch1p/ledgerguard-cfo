@@ -33,7 +33,7 @@
 | **Squads v4 Governance Resolution** | None | Reads live `SQDS4ep65...` Multisig PDA (`threshold`, `members`, `transactionIndex`) & derives Vault 0 PDA in 1 RPC call |
 | **CoinGecko Dec 1 Solana Wallets API** | Omitted | Full `/balances` (`BigInt(balance_raw)` precision), `/pnl`, paired UNIX 30d `/transfers` + depleted-mint pricing for burn/runway |
 | **Liquidity-Bounded Policy Tranches** | None (dumps entire bag) | Enforces `targetStablePct`, `maxSingleAssetPct`, `maxSwapHaircutBps` (default 300 bps) — auto-chunks thin-pool trims into TWAP Tranche 1 verified on Jupiter Swap V2 |
-| **Atomic ALT-Compressed Squads v4 Rebalance** | Read-only chat or 0-lamport no-op | Fetches Jupiter Swap V2 Address Lookup Tables via RPC, decompiles swap instructions, and packs real **`atomic_jupiter_swap`** + `proposalCreate` + SHA-256 SPL Memo v2 inside **`<=1,232B`** (with Vault-0-signed governance directive fallback on Devnet/oversized routes) |
+| **Executable Squads v4 Rebalance** | Read-only chat or 0-lamport no-op | Wraps a real Jupiter swap (`/swap/v2/build`) + `proposalCreate` + SHA-256 SPL Memo v2 in one **`<=1,232B`** transaction. The swap needs **only the vault's signature** and is simulated before it is returned. If it can't execute, you get a `blockedReason` and no transaction. Jupiter has no Devnet, so Devnet proposals carry a governance memo and move no funds |
 | **Token-2022 `xStocks` & CLMM Vault Exclusion** | Basic SPL only | Solana RPC `mintAuthority`, `freezeAuthority`, `permanentDelegate`, `transferFeeConfig`, `ScaledUiAmountConfig` (`NVDAx` scores clean `PASS`), plus batched RPC owner resolution excluding Orca/Raydium/Meteora/PumpSwap LP vaults |
 | **Visual Agent / Blink Surface** | Raw JSON / 16px favicon | Dynamic **600×600 vector SVG CFO Card** (`/api/card.svg`) powering Solana Actions v2.2 Blinks & Institutional Web Verifier |
 | **Real-Time New-Token Streaming (Tool #5)** | Polling only | **`watch_solana_new_tokens_g4`** MCP tool streaming CoinGecko Analyst **`OnchainNewToken` (`G4`)** WebSocket (with `new_pools` snapshot fallback) |
@@ -61,8 +61,8 @@
 
 ## How Solana is Used
 
-- **Squads v4 Multisig Governance (`@sqds/multisig`, `SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf`):** Deserializes live on-chain `Multisig` PDA state (`threshold`, `members`, `transactionIndex`), derives Vault 0 PDA deterministically, and compiles unsigned `vaultTransactionCreate` + `proposalCreate` v0 transactions ready for multisig members to review and sign in Squads UI (`app.squads.so`).
-- **ALT-Compressed Jupiter Swap V2 Rebalancing (`api.jup.ag/swap/v2/order`):** Prices realizable exit NAV across Vault holdings and $10K/$50K/$250K tiers, resolves Jupiter Address Lookup Tables via Solana JSON-RPC `getMultipleAccounts`, decompiles swap instructions with `TransactionMessage.decompile`, and packs them directly inside Squads v4 `vaultTransactionCreate` within the 1,232-byte Solana MTU limit.
+- **Squads v4 Multisig Governance (`@sqds/multisig`, `SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf`):** Deserializes live on-chain `Multisig` PDA state (`threshold`, `members`, `transactionIndex`), derives Vault 0 PDA deterministically, checks that the proposer is a member with Initiate permission, and compiles unsigned `vaultTransactionCreate` + `proposalCreate` v0 transactions ready for multisig members to review and sign in Squads UI (`app.squads.so`).
+- **Jupiter Swap V2 Rebalancing:** `/swap/v2/order` prices realizable exit NAV across vault holdings and $10K/$50K/$250K tiers. `/swap/v2/build` supplies the raw swap instructions that go inside Squads v4 `vaultTransactionCreate`. Proposal routes use only pools with standing on-chain liquidity (Raydium, Orca, Meteora, Pump.fun AMM), because signers may approve hours later and a market-maker quote would have expired. A quote is refused if it falls further below the tokens' CoinGecko value than the policy's `maxSwapHaircutBps`.
 - **SPL Memo v2 Cryptographic Attestations (`MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr`):** Bundles a key-sorted SHA-256 evidence digest (≤566 bytes) atomically with every Squads proposal and powers standalone Solana Actions v2.2 Blink signing (`/actions.json` + `/api/actions/attest`).
 - **On-Chain Token-2022 & CLMM Vault Forensics:** Queries Solana RPC `getAccountInfo(jsonParsed)` for `mintAuthority`, `freezeAuthority`, `permanentDelegate`, `transferFeeConfig`, and `xStocks` `scaledUiAmountConfig`, plus batched `getMultipleAccounts` to exclude Orca, Raydium, Meteora, Kamino, and PumpSwap LP token vaults from whale concentration metrics.
 
@@ -76,7 +76,7 @@
 
 ## Quick Start & 5-Tool MCP Configuration
 
-### 1. Run Deterministic Unit Tests (8/8 Offline — Zero Keys Required)
+### 1. Run Deterministic Unit Tests (Offline, Zero Keys Required)
 ```bash
 npm install
 npm test
@@ -88,8 +88,8 @@ npm run typecheck
 cp .env.example .env
 # Audit a live Mainnet 2-of-3 Squads v4 Multisig PDA (auto-derives Vault 0 PDA + Jupiter Swap V2 exit haircut + TWAP tranches):
 npm run cli -- treasury DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT
-# Build atomic unsigned Squads v4 Proposal + ALT-compressed Jupiter Swap V2 + SHA-256 SPL Memo v2:
-npm run cli -- squads-propose DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT 6n75Y54KmcNPwKfBs2qBdVLZcRr7vc7i4vNKvVUYweqZ mainnet-beta
+# Build an unsigned Squads v4 proposal (the proposer must be a member with Initiate permission; nothing is sent):
+npm run cli -- squads-propose DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT 14B7i1k6CooYuuG7pVXFyed7NqekyPmwoddC6r3A5y6i mainnet-beta
 # Audit regulated Token-2022 xStock (NVDAx) with live ScaledUiAmountConfig + 3-tier exit depth:
 npm run cli -- token Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh
 # Optional live Devnet 2-of-3 Squads v4 + Negative Soundness Proof (requires Devnet SOL from faucet.solana.com):

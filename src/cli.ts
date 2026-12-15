@@ -52,6 +52,7 @@ if (cmd === 'treasury') {
       trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
       trancheNumber: 1,
       totalTranches: tp.requiredTranches,
+      maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
     },
     rpcUrl: activeRpc,
     jupiterApiKey,

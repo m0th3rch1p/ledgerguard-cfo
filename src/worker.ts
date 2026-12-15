@@ -87,7 +87,7 @@ const MCP_TOOLS = [
   {
     name: 'build_squads_rebalance_proposal',
     description:
-      'Build an atomic unsigned Solana v0 VersionedTransaction combining Squads v4 vaultTransactionCreate (packing ALT-resolved Jupiter Swap V2 direct-route swap when <=1232B, or Vault-0-signed rebalance directive) + proposalCreate + canonical <=566-byte SHA-256 SPL Memo v2 verdict stamp, sized to liquidity-bounded Tranche 1.',
+      'Build an atomic unsigned Solana v0 VersionedTransaction combining Squads v4 vaultTransactionCreate (wrapping a Jupiter swap that needs only the vault signature and has been simulated; on devnet, a governance memo that moves no funds; if no executable swap exists, blockedReason and no transaction) + proposalCreate + canonical <=566-byte SHA-256 SPL Memo v2 verdict stamp, sized to liquidity-bounded Tranche 1.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -448,9 +448,9 @@ async function runSquadsProposal(){
   });
   const d = await r.json();
   const prop = d.proposal || {};
-  document.getElementById('resStatus').textContent = prop.proposalPayloadKind || 'BUILT';
+  document.getElementById('resStatus').textContent = prop.blockedReason ? 'NOT BUILT: ' + prop.blockedReason : (prop.proposalPayloadKind || d.error || 'ERROR');
   setKpis([
-    { k: 'Payload Kind', v: prop.proposalPayloadKind === 'atomic_jupiter_swap' ? 'ATOMIC JUP V2' : 'VAULT DIRECTIVE', cls: 'v-good', s: 'Tx #' + (prop.transactionIndex || '1') },
+    { k: 'Payload Kind', v: prop.proposalPayloadKind === 'atomic_jupiter_swap' ? 'JUPITER SWAP' : prop.proposalPayloadKind === 'governance_memo_only' ? 'MEMO ONLY' : 'NOT BUILT', cls: prop.proposalPayloadKind === 'atomic_jupiter_swap' ? 'v-good' : 'v-warn', s: 'Tx #' + (prop.transactionIndex || '1') },
     { k: 'Packet Size', v: (prop.serializedBytes || 0) + ' / 1232 B', cls: 'v-good', s: 'Memo: ' + (prop.memoByteLength || 0) + ' B' },
     { k: 'Tranche 1 Size', v: fmtUsd(d.rebalancePlan && d.rebalancePlan.tranchePlan && d.rebalancePlan.tranchePlan.tranche1Usd), s: 'Policy cap ≤' + p.maxSwapHaircutBps + ' bps' },
     { k: 'Audit Verdict', v: d.auditVerdict || 'n/a', cls: d.auditVerdict === 'HEALTHY' ? 'v-good' : 'v-warn', s: cluster }
@@ -591,6 +591,7 @@ async function handleSingleMcpRpc(
           trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
           trancheNumber: 1,
           totalTranches: tp.requiredTranches,
+          maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
         },
         rpcUrl: activeRpc,
         jupiterApiKey: ctx.jupiterApiKey,
@@ -898,6 +899,7 @@ export default {
             trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
             trancheNumber: 1,
             totalTranches: tp.requiredTranches,
+            maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
           },
           rpcUrl: activeRpc,
           jupiterApiKey,

@@ -44,7 +44,7 @@ server.tool(
 
 server.tool(
   'build_squads_rebalance_proposal',
-  'Build an atomic unsigned Solana v0 VersionedTransaction combining Squads v4 vaultTransactionCreate (packing ALT-resolved Jupiter Swap V2 rebalance swap when <=1232B, or Vault-0-signed rebalance execution directive) + proposalCreate + canonical <=566-byte SHA-256 SPL Memo v2 verdict stamp, sized to liquidity-bounded Tranche 1.',
+  'Build an atomic unsigned Solana v0 VersionedTransaction combining Squads v4 vaultTransactionCreate (wrapping a Jupiter swap that needs only the vault signature and has been simulated; on devnet, a governance memo that moves no funds) + proposalCreate + canonical <=566-byte SHA-256 SPL Memo v2 verdict stamp, sized to liquidity-bounded Tranche 1. If no executable swap exists it returns blockedReason and no transaction.',
   {
     multisigPda: z.string().describe('Squads v4 Multisig PDA (base58)'),
     proposerPubkey: z.string().describe('Multisig member pubkey with Proposer permission (base58)'),
@@ -83,6 +83,7 @@ server.tool(
         trimRawUnits: tp.tranche1RawUnits || audit.rebalancePlan.recommendedTrimRawUnits,
         trancheNumber: 1,
         totalTranches: tp.requiredTranches,
+        maxPriceShortfallBps: audit.policy.maxSwapHaircutBps,
       },
       rpcUrl: rpc,
       jupiterApiKey: JUP_KEY,

@@ -12,6 +12,39 @@ import {
 export const SPL_MEMO_V2_PROGRAM_ID = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr')
 export const SQUADS_V4_PROGRAM_ID = new PublicKey('SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf')
 
+const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+const PACKET_LIMIT = 1232
+const DEFAULT_MAINNET_RPC = 'https://solana-rpc.publicnode.com'
+
+/**
+ * Swap routes are limited to pools whose liquidity stays on chain. Signers may approve hours after the
+ * proposal is filed, so quotes that expire or need a market maker's signature are useless here.
+ * Labels are Jupiter's, and are case sensitive.
+ */
+export const STANDING_LIQUIDITY_DEXES = [
+  'Raydium',
+  'Raydium CLMM',
+  'Raydium CP',
+  'Whirlpool',
+  'Orca V2',
+  'Meteora',
+  'Meteora DLMM',
+  'Meteora DAMM v2',
+  'Pump.fun Amm',
+]
+export const DEFAULT_PROPOSAL_SLIPPAGE_BPS = 150
+export const DEFAULT_MAX_PRICE_SHORTFALL_BPS = 300
+
+function rpcCandidatesFor(rpcUrl: string): string[] {
+  return Array.from(
+    new Set(
+      rpcUrl.includes('devnet')
+        ? [rpcUrl, 'https://solana-devnet-rpc.publicnode.com', 'https://api.devnet.solana.com']
+        : [rpcUrl, DEFAULT_MAINNET_RPC, 'https://api.mainnet-beta.solana.com'],
+    ),
+  )
+}
+
 export interface CanonicalVerdictPayload {
   v: 'lg-v1'
   vault: string
@@ -90,6 +123,13 @@ export interface ResolvedSquadsInfo {
   membersCount: number | null
   transactionIndex: string | null
   staleTransactionIndex: string | null
+  /** Squads permission bits: 1 = Initiate, 2 = Vote, 4 = Execute */
+  members?: Array<{ key: string; permissionMask: number }>
+}
+
+export function canInitiateProposals(info: ResolvedSquadsInfo, pubkey: string): boolean {
+  const member = info.members?.find((m) => m.key === pubkey)
+  return member !== undefined && (member.permissionMask & 1) === 1
 }
 
 /**
@@ -100,11 +140,15 @@ export async function resolveSquadsMultisigOrVault(params: {
   address: string
   vaultIndex?: number
   rpcUrl?: string
+  /** Skip the 60s cache. Required before building a proposal: a stale transactionIndex makes it fail. */
+  fresh?: boolean
 }): Promise<ResolvedSquadsInfo> {
   const vaultIndex = params.vaultIndex ?? 0
+  const rpcUrl = params.rpcUrl || DEFAULT_MAINNET_RPC
+  const cluster = rpcUrl.includes('devnet') ? 'devnet' : 'mainnet'
   const cfCache: Cache | null =
-    typeof caches !== 'undefined' && (caches as any)?.default ? ((caches as any).default as Cache) : null
-  const cacheKeyUrl = `https://sqds-pda-cache.ledgerguard.internal/${params.address}/${vaultIndex}`
+    !params.fresh && typeof caches !== 'undefined' && (caches as any)?.default ? ((caches as any).default as Cache) : null
+  const cacheKeyUrl = `https://sqds-pda-cache.ledgerguard.internal/${cluster}/${params.address}/${vaultIndex}`
   if (cfCache) {
     try {
       const hit = await cfCache.match(new Request(cacheKeyUrl))
@@ -117,9 +161,7 @@ export async function resolveSquadsMultisigOrVault(params: {
     }
   }
 
-  const rpcCandidates = Array.from(
-    new Set([params.rpcUrl, 'https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'].filter(Boolean)),
-  ) as string[]
+  const rpcCandidates = rpcCandidatesFor(rpcUrl)
   const pubkey = new PublicKey(params.address)
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -156,6 +198,7 @@ export async function resolveSquadsMultisigOrVault(params: {
             membersCount: Array.isArray(msAccount.members) ? msAccount.members.length : null,
             transactionIndex: msAccount.transactionIndex.toString(),
             staleTransactionIndex: msAccount.staleTransactionIndex.toString(),
+            members: msAccount.members.map((m) => ({ key: m.key.toBase58(), permissionMask: m.permissions.mask })),
           }
           if (cfCache) {
             try {
@@ -203,24 +246,9 @@ export async function resolveSquadsMultisigOrVault(params: {
   }
 }
 
-/**
- * Builds an atomic unsigned Solana v0 VersionedTransaction combining:
- * 1. Squads v4 vaultTransactionCreate (wrapping vault rebalance/memo instructions)
- * 2. Squads v4 proposalCreate (Active immediately for multisig signers)
- * 3. SPL Memo v2 canonical SHA-256 audit verdict stamp (keys: [], <= 566 bytes)
- * Zero private keys ever touch the server.
- */
 async function fetchRecentBlockhash(rpcUrl: string): Promise<string> {
-  const isDevnet = rpcUrl.includes('devnet')
-  const candidates = Array.from(
-    new Set(
-      isDevnet
-        ? [rpcUrl, 'https://solana-devnet-rpc.publicnode.com', 'https://api.devnet.solana.com']
-        : [rpcUrl, 'https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'],
-    ),
-  )
   let lastErr = 'no rpc responded'
-  for (const url of candidates) {
+  for (const url of rpcCandidatesFor(rpcUrl)) {
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -247,24 +275,38 @@ async function fetchRecentBlockhash(rpcUrl: string): Promise<string> {
   throw new Error(`Failed to fetch Solana blockhash: ${lastErr}`)
 }
 
-async function fetchSingleAccountBase64(pubkey: string, rpcCandidates: string[]): Promise<string | null> {
-  for (const endpoint of rpcCandidates) {
+export interface SimulationResult {
+  ok: boolean
+  error: string | null
+}
+
+/** Simulates without signatures. Returns null when no RPC answered, which callers must not read as success. */
+async function simulateUnsigned(tx: VersionedTransaction, rpcUrl: string): Promise<SimulationResult | null> {
+  const encoded = Buffer.from(tx.serialize()).toString('base64')
+  for (const url of rpcCandidatesFor(rpcUrl)) {
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetch(url, {
         method: 'POST',
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(6000),
         headers: { 'Content-Type': 'application/json', 'User-Agent': 'LedgerGuard-CFO/2.2' },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
-          method: 'getAccountInfo',
-          params: [pubkey, { encoding: 'base64', commitment: 'confirmed' }],
+          method: 'simulateTransaction',
+          params: [
+            encoded,
+            { encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed' },
+          ],
         }),
       })
       if (!res.ok) continue
       const j: any = await res.json()
-      const b64 = Array.isArray(j?.result?.value?.data) ? j.result.value.data[0] : null
-      if (typeof b64 === 'string' && b64.length > 0) return b64
+      const value = j?.result?.value
+      if (!value) continue
+      if (!value.err) return { ok: true, error: null }
+      const logs: string[] = Array.isArray(value.logs) ? value.logs : []
+      const detail = logs.filter((l) => /insufficient|Error Message/i.test(l)).pop()
+      return { ok: false, error: detail ? JSON.stringify(value.err) + ': ' + detail : JSON.stringify(value.err) }
     } catch {
       // try next RPC
     }
@@ -272,29 +314,139 @@ async function fetchSingleAccountBase64(pubkey: string, rpcCandidates: string[])
   return null
 }
 
-async function fetchAddressLookupTables(
-  keys: PublicKey[],
-  rpcUrl: string,
-): Promise<AddressLookupTableAccount[]> {
-  if (keys.length === 0) return []
-  const candidates = Array.from(
-    new Set([rpcUrl, 'https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'].filter(Boolean)),
-  )
-  const resolved = await Promise.all(
-    keys.map(async (key) => {
-      const b64 = await fetchSingleAccountBase64(key.toBase58(), candidates)
-      if (!b64) return null
-      try {
-        const state = AddressLookupTableAccount.deserialize(Buffer.from(b64, 'base64'))
-        return new AddressLookupTableAccount({ key, state })
-      } catch {
-        return null
-      }
-    }),
-  )
-  return resolved.filter((t): t is AddressLookupTableAccount => t !== null)
+/** Simulates the swap alone. The vault pays the fee, or the proposer if the vault holds no SOL. */
+async function simulateInnerSwap(params: {
+  instructions: TransactionInstruction[]
+  lookupTables: AddressLookupTableAccount[]
+  vaultPda: PublicKey
+  proposerPubkey: PublicKey
+  blockhash: string
+  rpcUrl: string
+}): Promise<SimulationResult | null> {
+  let result: SimulationResult | null = null
+  for (const payerKey of [params.vaultPda, params.proposerPubkey]) {
+    const message = new TransactionMessage({
+      payerKey,
+      recentBlockhash: params.blockhash,
+      instructions: params.instructions,
+    }).compileToV0Message(params.lookupTables)
+    result = await simulateUnsigned(new VersionedTransaction(message), params.rpcUrl)
+    if (!result || result.ok || !/AccountNotFound|ForFee/.test(result.error ?? '')) return result
+  }
+  return result
 }
 
+export interface ParsedJupiterBuild {
+  instructions: TransactionInstruction[]
+  lookupTables: AddressLookupTableAccount[]
+  outUsdc: number
+  minOutUsdc: number
+  route: string[]
+}
+
+/**
+ * Turns a Jupiter /swap/v2/build response into vault instructions.
+ * Throws if any signer other than the vault is needed, because a Squads vault can only sign for itself.
+ */
+export function parseJupiterBuild(raw: any, vaultPda: PublicKey): ParsedJupiterBuild {
+  if (!raw?.swapInstruction || !raw.outAmount || !raw.otherAmountThreshold) {
+    throw new Error('no_executable_route: ' + String(raw?.error || 'Jupiter returned no swap instruction').slice(0, 100))
+  }
+  const toIx = (i: any) =>
+    new TransactionInstruction({
+      programId: new PublicKey(i.programId),
+      keys: i.accounts.map((a: any) => ({
+        pubkey: new PublicKey(a.pubkey),
+        isSigner: Boolean(a.isSigner),
+        isWritable: Boolean(a.isWritable),
+      })),
+      data: Buffer.from(i.data, 'base64'),
+    })
+  const instructions = [
+    ...(raw.setupInstructions ?? []),
+    raw.swapInstruction,
+    ...(raw.cleanupInstruction ? [raw.cleanupInstruction] : []),
+    ...(raw.otherInstructions ?? []),
+  ].map(toIx)
+
+  const extraSigner = instructions.flatMap((i) => i.keys).find((k) => k.isSigner && !k.pubkey.equals(vaultPda))
+  if (extraSigner) throw new Error('route_needs_extra_signer: ' + extraSigner.pubkey.toBase58())
+
+  const lookupTables = Object.entries((raw.addressesByLookupTableAddress ?? {}) as Record<string, string[]>).map(
+    ([key, addresses]) =>
+      new AddressLookupTableAccount({
+        key: new PublicKey(key),
+        state: {
+          deactivationSlot: BigInt('18446744073709551615'),
+          lastExtendedSlot: 0,
+          lastExtendedSlotStartIndex: 0,
+          addresses: addresses.map((a) => new PublicKey(a)),
+        },
+      }),
+  )
+  return {
+    instructions,
+    lookupTables,
+    outUsdc: Number(raw.outAmount) / 1e6,
+    minOutUsdc: Number(raw.otherAmountThreshold) / 1e6,
+    route: (raw.routePlan ?? []).map((r: any) => String(r?.swapInfo?.label ?? 'unknown')),
+  }
+}
+
+async function fetchJupiterBuild(query: Record<string, string>, jupiterApiKey?: string): Promise<any> {
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (jupiterApiKey) headers['x-api-key'] = jupiterApiKey
+  const url = 'https://api.jup.ag/swap/v2/build?' + new URLSearchParams(query).toString()
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(6000) })
+    // Keyless access allows one request every 2 seconds, and the audit has just used some.
+    if (res.status !== 429) return res.json()
+    await new Promise((r) => setTimeout(r, 2200))
+  }
+  throw new Error('jupiter_rate_limited: set JUPITER_API_KEY')
+}
+
+export interface SquadsProposalResult {
+  multisigPda: string
+  multisigLiveOnchain: boolean
+  /** 'none' means nothing was built: see blockedReason. 'governance_memo_only' moves no funds. */
+  proposalPayloadKind: 'atomic_jupiter_swap' | 'governance_memo_only' | 'custom_inner_ixs' | 'none'
+  blockedReason: string | null
+  innerDirective: string | null
+  jupiterSwapProbe: {
+    attempted: boolean
+    fittedSinglePacket: boolean
+    resolvedAltCount: number
+    innerInstructionCount: number
+    candidatePacketBytes: number | null
+    estimatedOutUsdc: number | null
+    minOutUsdc: number | null
+    slippageBps: number
+    route: string[]
+    source: string
+    reason: string
+  }
+  innerSimulation: SimulationResult | null
+  /** Simulates filing the proposal. A failure here usually means the proposer needs SOL for rent. */
+  createSimulation: SimulationResult | null
+  vaultPda: string
+  transactionIndex: string
+  transactionPda: string
+  proposalPda: string
+  squadsUiUrl: string
+  unsignedTransactionBase64: string | null
+  serializedBytes: number | null
+  memoByteLength: number | null
+  recentBlockhash: string | null
+}
+
+/**
+ * Builds one unsigned v0 transaction: Squads v4 vaultTransactionCreate + proposalCreate + SPL Memo v2 verdict.
+ *
+ * On mainnet the proposal wraps a real Jupiter swap that needs only the vault's signature, and that has just
+ * been simulated. If that isn't possible, no transaction is returned and blockedReason says why.
+ * Jupiter has no devnet, so a devnet proposal carries a vault-signed governance memo and moves no funds.
+ */
 export async function buildUnsignedSquadsRebalanceAndMemo(params: {
   multisigPda: string
   proposerPubkey: string
@@ -311,288 +463,246 @@ export async function buildUnsignedSquadsRebalanceAndMemo(params: {
     trimRawUnits?: string | null
     trancheNumber?: number
     totalTranches?: number
+    /** Refuse a quote this far below the CoinGecko value of the tokens being sold. */
+    maxPriceShortfallBps?: number
   }
+  slippageBps?: number
   innerInstructions?: TransactionInstruction[]
   innerLookupTables?: AddressLookupTableAccount[]
   rpcUrl?: string
   jupiterApiKey?: string
-}) {
-  const rpcUrl = params.rpcUrl || 'https://solana-rpc.publicnode.com'
+}): Promise<SquadsProposalResult> {
+  const rpcUrl = params.rpcUrl || DEFAULT_MAINNET_RPC
   const isDevnet = rpcUrl.includes('devnet')
   const multisigPda = new PublicKey(params.multisigPda)
   const proposerPubkey = new PublicKey(params.proposerPubkey)
   const vaultIndex = params.vaultIndex ?? 0
-
+  const slippageBps = params.slippageBps ?? DEFAULT_PROPOSAL_SLIPPAGE_BPS
   const [vaultPda] = multisig.getVaultPda({ multisigPda, index: vaultIndex })
 
   const resolved = await resolveSquadsMultisigOrVault({
     address: params.multisigPda,
     vaultIndex,
     rpcUrl,
+    fresh: true,
   })
-  const nextTxIndex =
-    resolved.isSquadsMultisig && resolved.transactionIndex !== null
-      ? BigInt(Number(resolved.transactionIndex) + 1)
-      : 1n
-  const multisigLiveOnchain = resolved.isSquadsMultisig
-
-  const blockhash = await fetchRecentBlockhash(rpcUrl)
-
-  // Construct real inner vault instructions:
-  // 1) Caller-supplied instructions if provided
-  // 2) On Mainnet when rebalance trim target exists: request Jupiter Swap V2 direct-route order,
-  //    resolve any Address Lookup Tables (ALTs) via Solana RPC, decompile inner swap instructions,
-  //    and pack atomically into Squads v4 `vaultTransactionCreate` + `proposalCreate` + SHA-256 SPL Memo v2
-  //    whenever serialized outer v0 packet stays <= 1,232 bytes!
-  // 3) Fallback / Devnet / oversized multi-hop route: Vault-0-signed SPL Memo v2 Governance Execution Directive
-  let proposalPayloadKind: 'atomic_jupiter_swap' | 'vault_signed_rebalance_order' | 'custom_inner_ixs' =
-    'vault_signed_rebalance_order'
-  let innerDirective: string | null = null
-  let innerIxs: TransactionInstruction[] = []
-  let activeLookupTables: AddressLookupTableAccount[] = params.innerLookupTables || []
-  let chosenMemoStr: string = params.canonicalMemoJson
-  let jupiterSwapProbe: {
-    attempted: boolean
-    fittedSinglePacket: boolean
-    resolvedAltCount: number
-    innerInstructionCount: number
-    candidatePacketBytes: number | null
-    estimatedOutUsdc: number | null
-    reason: string
-  } = {
-    attempted: false,
-    fittedSinglePacket: false,
-    resolvedAltCount: 0,
-    innerInstructionCount: 0,
-    candidatePacketBytes: null,
-    estimatedOutUsdc: null,
-    reason: isDevnet ? 'devnet_mode_uses_vault_directive' : 'no_trim_raw_units_supplied',
-  }
-
-  if (params.innerInstructions && params.innerInstructions.length > 0) {
-    innerIxs = params.innerInstructions
-    proposalPayloadKind = 'custom_inner_ixs'
-  } else {
-    const dir = params.rebalanceDirective
-    let attemptedJupiterSwapIxs: TransactionInstruction[] | null = null
-    let resolvedSwapAlts: AddressLookupTableAccount[] = []
-
-    if (
-      !isDevnet &&
-      dir?.primaryTrimMint &&
-      dir.trimRawUnits &&
-      /^\d+$/.test(dir.trimRawUnits) &&
-      dir.trimRawUnits !== '0'
-    ) {
-      jupiterSwapProbe.attempted = true
-      try {
-        const headers: Record<string, string> = { Accept: 'application/json' }
-        if (params.jupiterApiKey) headers['x-api-key'] = params.jupiterApiKey
-        const qsBase = `inputMint=${encodeURIComponent(dir.primaryTrimMint)}&outputMint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&amount=${dir.trimRawUnits}&taker=${vaultPda.toBase58()}`
-        // Try compact direct route first (fewer accounts -> much easier to fit <= 1,232B alongside Squads + Memo), fallback to full router
-        const urls = [
-          `https://api.jup.ag/swap/v2/order?${qsBase}&onlyDirectRoutes=true&maxAccounts=18`,
-          `https://api.jup.ag/swap/v2/order?${qsBase}`,
-        ]
-        let jData: any = null
-        for (const u of urls) {
-          const jRes = await fetch(u, { headers, signal: AbortSignal.timeout(5000) })
-          if (jRes.ok) {
-            const parsed: any = await jRes.json()
-            if (typeof parsed?.transaction === 'string' && parsed.transaction.length > 32) {
-              jData = parsed
-              break
-            }
-          }
-        }
-        if (jData?.outAmount) {
-          jupiterSwapProbe.estimatedOutUsdc = Math.round((Number(jData.outAmount) / 1e6) * 100) / 100
-        }
-        if (jData && typeof jData.transaction === 'string') {
-          const jTx = VersionedTransaction.deserialize(Buffer.from(jData.transaction, 'base64'))
-          const altKeys = jTx.message.addressTableLookups.map((l) => l.accountKey)
-          if (altKeys.length > 0) {
-            resolvedSwapAlts = await fetchAddressLookupTables(altKeys, rpcUrl)
-            jupiterSwapProbe.resolvedAltCount = resolvedSwapAlts.length
-          }
-          if (altKeys.length === 0 || resolvedSwapAlts.length === altKeys.length) {
-            const decompiledMsg = TransactionMessage.decompile(jTx.message, {
-              addressLookupTableAccounts: resolvedSwapAlts,
-            })
-            const filtered = decompiledMsg.instructions.filter((ix) => {
-              const pid = ix.programId.toBase58()
-              return pid !== 'ComputeBudget111111111111111111111111111111'
-            })
-            jupiterSwapProbe.innerInstructionCount = filtered.length
-            if (filtered.length > 0 && filtered.length <= 6) {
-              attemptedJupiterSwapIxs = filtered
-            } else {
-              jupiterSwapProbe.reason = `route_has_${filtered.length}_instructions`
-            }
-          } else {
-            jupiterSwapProbe.reason = 'alt_resolution_incomplete'
-          }
-        } else {
-          jupiterSwapProbe.reason = 'jupiter_order_returned_no_tx'
-        }
-      } catch (err) {
-        jupiterSwapProbe.reason = err instanceof Error ? err.message.slice(0, 64) : 'jupiter_probe_error'
-      }
-    }
-
-    const sym = (dir?.primaryTrimSymbol || 'SPL').slice(0, 12)
-    const trimUsd = Math.round(dir?.recommendedTrimUsd ?? 0)
-    const defUsd = Math.round(dir?.usdcDeficitUsd ?? 0)
-    const navUsd = Math.round(dir?.nominalNavUsd ?? 0)
-    const exitUsd = Math.round(dir?.realizableExitNavUsd ?? navUsd)
-    const trSuffix =
-      dir?.totalTranches && dir.totalTranches > 1 ? `|TR:${dir.trancheNumber ?? 1}/${dir.totalTranches}` : ''
-    innerDirective = `LG1|SQUADS_EXEC_ORDER|SELL:${sym}:$${trimUsd}->USDC|DEFICIT:$${defUsd}|NAV:$${navUsd}|EXIT:$${exitUsd}${trSuffix}|TX:${nextTxIndex.toString()}`
-
-    const vaultSignedDirectiveIx = new TransactionInstruction({
-      programId: SPL_MEMO_V2_PROGRAM_ID,
-      keys: [{ pubkey: vaultPda, isSigner: true, isWritable: false }],
-      data: Buffer.from(innerDirective, 'utf8'),
-    })
-
-    if (attemptedJupiterSwapIxs) {
-      // Test packet ceiling (<= 1,232 bytes) using ALT compression inside Squads v4 + outer v0 message!
-      // First try full canonical JSON Memo (336B); if over 1,232B, automatically compact to SHA-256 pipe Memo (~98B)
-      // so the real ALT-compressed Jupiter Swap V2 instructions pack atomically into a single v0 tx!
-      const memoCandidates = Array.from(
-        new Set([params.canonicalMemoJson, params.compactMemoPipe].filter((x): x is string => Boolean(x))),
-      )
-      let packed = false
-      let lastErr = 'exceeds_1232B'
-      for (const candidateMemo of memoCandidates) {
-        try {
-          const testInner = new TransactionMessage({
-            payerKey: vaultPda,
-            recentBlockhash: blockhash,
-            instructions: attemptedJupiterSwapIxs,
-          })
-          const testVaultTx = multisig.instructions.vaultTransactionCreate({
-            multisigPda,
-            transactionIndex: nextTxIndex,
-            creator: proposerPubkey,
-            vaultIndex,
-            ephemeralSigners: 0,
-            transactionMessage: testInner,
-            addressLookupTableAccounts: resolvedSwapAlts,
-          })
-          const testProp = multisig.instructions.proposalCreate({
-            multisigPda,
-            transactionIndex: nextTxIndex,
-            creator: proposerPubkey,
-            isDraft: false,
-          })
-          const testMemo = new TransactionInstruction({
-            programId: SPL_MEMO_V2_PROGRAM_ID,
-            keys: [],
-            data: Buffer.from(candidateMemo, 'utf8'),
-          })
-          const testBytes = new VersionedTransaction(
-            new TransactionMessage({
-              payerKey: proposerPubkey,
-              recentBlockhash: blockhash,
-              instructions: [testVaultTx, testProp, testMemo],
-            }).compileToV0Message(resolvedSwapAlts),
-          ).serialize().length
-          jupiterSwapProbe.candidatePacketBytes = testBytes
-          if (testBytes <= 1232) {
-            innerIxs = attemptedJupiterSwapIxs
-            activeLookupTables = resolvedSwapAlts
-            chosenMemoStr = candidateMemo
-            proposalPayloadKind = 'atomic_jupiter_swap'
-            jupiterSwapProbe.fittedSinglePacket = true
-            jupiterSwapProbe.reason =
-              candidateMemo === params.canonicalMemoJson
-                ? `atomic_jupiter_swap_packed_with_json_memo (${testBytes}B <= 1232B)`
-                : `atomic_jupiter_swap_packed_with_sha256_pipe_memo (${testBytes}B <= 1232B)`
-            packed = true
-            break
-          }
-          lastErr = `exceeds_1232B (${testBytes}B)`
-        } catch (err) {
-          lastErr = err instanceof Error ? err.message.slice(0, 80) : 'pack_error'
-        }
-      }
-      if (!packed) {
-        innerIxs = [vaultSignedDirectiveIx]
-        proposalPayloadKind = 'vault_signed_rebalance_order'
-        jupiterSwapProbe.reason = `${lastErr}; fell back to Vault-0 governance directive`
-      }
-    } else {
-      innerIxs = [vaultSignedDirectiveIx]
-      proposalPayloadKind = 'vault_signed_rebalance_order'
-    }
-  }
-
-  const innerMessage = new TransactionMessage({
-    payerKey: vaultPda,
-    recentBlockhash: blockhash,
-    instructions: innerIxs,
-  })
-
-  const ixVaultTx = multisig.instructions.vaultTransactionCreate({
-    multisigPda,
-    transactionIndex: nextTxIndex,
-    creator: proposerPubkey,
-    vaultIndex,
-    ephemeralSigners: 0,
-    transactionMessage: innerMessage,
-    addressLookupTableAccounts: activeLookupTables,
-    ...(proposalPayloadKind === 'atomic_jupiter_swap'
-      ? {}
-      : { memo: 'LedgerGuard CFO vault-signed rebalance execution directive' }),
-  })
-
-  const ixProposal = multisig.instructions.proposalCreate({
-    multisigPda,
-    transactionIndex: nextTxIndex,
-    creator: proposerPubkey,
-    isDraft: false,
-  })
-
-  const memoBytes = Buffer.from(chosenMemoStr, 'utf8')
-  if (memoBytes.length > 566) {
-    throw new Error(`SPL Memo v2 exceeds 566-byte limit (${memoBytes.length}B)`)
-  }
-  const ixMemo = new TransactionInstruction({
-    programId: SPL_MEMO_V2_PROGRAM_ID,
-    keys: [],
-    data: memoBytes,
-  })
-
-  const outerMsg = new TransactionMessage({
-    payerKey: proposerPubkey,
-    recentBlockhash: blockhash,
-    instructions: [ixVaultTx, ixProposal, ixMemo],
-  }).compileToV0Message(activeLookupTables)
-
-  const unsignedTx = new VersionedTransaction(outerMsg)
-  const serialized = unsignedTx.serialize()
-  if (serialized.length > 1232) {
-    throw new Error(`Serialized v0 tx (${serialized.length}B) exceeds 1232-byte Solana packet ceiling`)
-  }
-
+  const nextTxIndex = BigInt(resolved.transactionIndex ?? '0') + 1n
   const [transactionPda] = multisig.getTransactionPda({ multisigPda, index: nextTxIndex })
   const [proposalPda] = multisig.getProposalPda({ multisigPda, transactionIndex: nextTxIndex })
 
-  return {
+  const result: SquadsProposalResult = {
     multisigPda: multisigPda.toBase58(),
-    multisigLiveOnchain,
-    proposalPayloadKind,
-    innerDirective,
-    jupiterSwapProbe,
+    multisigLiveOnchain: resolved.isSquadsMultisig,
+    proposalPayloadKind: 'none',
+    blockedReason: null,
+    innerDirective: null,
+    jupiterSwapProbe: {
+      attempted: false,
+      fittedSinglePacket: false,
+      resolvedAltCount: 0,
+      innerInstructionCount: 0,
+      candidatePacketBytes: null,
+      estimatedOutUsdc: null,
+      minOutUsdc: null,
+      slippageBps,
+      route: [],
+      source: 'api.jup.ag/swap/v2/build',
+      reason: isDevnet ? 'jupiter_has_no_devnet' : 'not_attempted',
+    },
+    innerSimulation: null,
+    createSimulation: null,
     vaultPda: vaultPda.toBase58(),
     transactionIndex: nextTxIndex.toString(),
     transactionPda: transactionPda.toBase58(),
     proposalPda: proposalPda.toBase58(),
     squadsUiUrl: `https://app.squads.so/squads/${vaultPda.toBase58()}/transactions/${transactionPda.toBase58()}`,
-    unsignedTransactionBase64: Buffer.from(serialized).toString('base64'),
-    serializedBytes: serialized.length,
-    memoByteLength: memoBytes.length,
-    recentBlockhash: blockhash,
+    unsignedTransactionBase64: null,
+    serializedBytes: null,
+    memoByteLength: null,
+    recentBlockhash: null,
   }
+  const probe = result.jupiterSwapProbe
+  const block = (reason: string): SquadsProposalResult => ({ ...result, proposalPayloadKind: 'none', blockedReason: reason })
+
+  if (!resolved.isSquadsMultisig) {
+    return block('multisig_not_found: no Squads v4 multisig could be read at this address on this cluster')
+  }
+  if (!canInitiateProposals(resolved, params.proposerPubkey)) {
+    return block('proposer_not_allowed: ' + params.proposerPubkey + ' is not a member with Initiate permission')
+  }
+
+  const blockhash = await fetchRecentBlockhash(rpcUrl)
+
+  const pack = (
+    instructions: TransactionInstruction[],
+    lookupTables: AddressLookupTableAccount[],
+    memo: string,
+    vaultTxMemo?: string,
+  ) => {
+    const memoData = Buffer.from(memo, 'utf8')
+    if (memoData.length > 566) throw new Error('memo_too_long: ' + memoData.length + 'B exceeds 566B')
+    const tx = new VersionedTransaction(
+      new TransactionMessage({
+        payerKey: proposerPubkey,
+        recentBlockhash: blockhash,
+        instructions: [
+          multisig.instructions.vaultTransactionCreate({
+            multisigPda,
+            transactionIndex: nextTxIndex,
+            creator: proposerPubkey,
+            vaultIndex,
+            ephemeralSigners: 0,
+            transactionMessage: new TransactionMessage({
+              payerKey: vaultPda,
+              recentBlockhash: blockhash,
+              instructions,
+            }),
+            addressLookupTableAccounts: lookupTables,
+            ...(vaultTxMemo ? { memo: vaultTxMemo } : {}),
+          }),
+          multisig.instructions.proposalCreate({
+            multisigPda,
+            transactionIndex: nextTxIndex,
+            creator: proposerPubkey,
+            isDraft: false,
+          }),
+          new TransactionInstruction({ programId: SPL_MEMO_V2_PROGRAM_ID, keys: [], data: memoData }),
+        ],
+      }).compileToV0Message(lookupTables),
+    )
+    return { tx, bytes: tx.serialize(), memoByteLength: memoData.length }
+  }
+
+  const finish = async (
+    kind: SquadsProposalResult['proposalPayloadKind'],
+    packed: ReturnType<typeof pack>,
+  ): Promise<SquadsProposalResult> => {
+    if (packed.bytes.length > PACKET_LIMIT) {
+      return block('transaction_too_large: ' + packed.bytes.length + 'B exceeds ' + PACKET_LIMIT + 'B')
+    }
+    return {
+      ...result,
+      proposalPayloadKind: kind,
+      createSimulation: await simulateUnsigned(packed.tx, rpcUrl),
+      unsignedTransactionBase64: Buffer.from(packed.bytes).toString('base64'),
+      serializedBytes: packed.bytes.length,
+      memoByteLength: packed.memoByteLength,
+      recentBlockhash: blockhash,
+    }
+  }
+
+  if (params.innerInstructions && params.innerInstructions.length > 0) {
+    return finish(
+      'custom_inner_ixs',
+      pack(params.innerInstructions, params.innerLookupTables ?? [], params.canonicalMemoJson),
+    )
+  }
+
+  const dir = params.rebalanceDirective
+
+  if (isDevnet) {
+    const sym = (dir?.primaryTrimSymbol || 'SPL').slice(0, 12)
+    const usd = (n: number | undefined) => '$' + Math.round(n ?? 0)
+    const tranche =
+      dir?.totalTranches && dir.totalTranches > 1 ? '|TR:' + (dir.trancheNumber ?? 1) + '/' + dir.totalTranches : ''
+    const directive =
+      'LG1|GOVERNANCE_MEMO|SELL:' + sym + ':' + usd(dir?.recommendedTrimUsd) + '->USDC|DEFICIT:' +
+      usd(dir?.usdcDeficitUsd) + '|NAV:' + usd(dir?.nominalNavUsd) + '|EXIT:' +
+      usd(dir?.realizableExitNavUsd ?? dir?.nominalNavUsd) + tranche + '|TX:' + nextTxIndex
+    result.innerDirective = directive
+    const memoIx = new TransactionInstruction({
+      programId: SPL_MEMO_V2_PROGRAM_ID,
+      keys: [{ pubkey: vaultPda, isSigner: true, isWritable: false }],
+      data: Buffer.from(directive, 'utf8'),
+    })
+    return finish(
+      'governance_memo_only',
+      pack([memoIx], [], params.canonicalMemoJson, 'LedgerGuard devnet governance memo (moves no funds)'),
+    )
+  }
+
+  if (!dir?.primaryTrimMint || !dir.trimRawUnits || !/^[1-9]\d*$/.test(dir.trimRawUnits)) {
+    return block('nothing_to_trim: the audit produced no token amount to sell')
+  }
+
+  probe.attempted = true
+  const memos = Array.from(
+    new Set([params.canonicalMemoJson, params.compactMemoPipe].filter((m): m is string => Boolean(m))),
+  )
+  let failure = 'no_executable_route'
+  for (const maxAccounts of ['22', '16']) {
+    let swap: ParsedJupiterBuild
+    try {
+      const raw = await fetchJupiterBuild(
+        {
+          inputMint: dir.primaryTrimMint,
+          outputMint: USDC_MINT,
+          amount: dir.trimRawUnits,
+          taker: vaultPda.toBase58(),
+          slippageBps: String(slippageBps),
+          maxAccounts,
+          dexes: STANDING_LIQUIDITY_DEXES.join(','),
+        },
+        params.jupiterApiKey,
+      )
+      swap = parseJupiterBuild(raw, vaultPda)
+    } catch (err) {
+      failure = err instanceof Error ? err.message : 'jupiter_build_failed'
+      continue
+    }
+    probe.resolvedAltCount = swap.lookupTables.length
+    probe.innerInstructionCount = swap.instructions.length
+    probe.estimatedOutUsdc = swap.outUsdc
+    probe.minOutUsdc = swap.minOutUsdc
+    probe.route = swap.route
+
+    const floorBps = dir.maxPriceShortfallBps ?? DEFAULT_MAX_PRICE_SHORTFALL_BPS
+    if (dir.recommendedTrimUsd > 0) {
+      const shortfallBps = Math.round((1 - swap.outUsdc / dir.recommendedTrimUsd) * 10000)
+      if (shortfallBps > floorBps) {
+        failure =
+          'quote_below_spot: $' + swap.outUsdc.toFixed(2) + ' offered for $' + dir.recommendedTrimUsd.toFixed(2) +
+          ' of tokens (' + shortfallBps + ' bps below CoinGecko value, limit ' + floorBps + ')'
+        continue
+      }
+    }
+
+    let packed: ReturnType<typeof pack> | null = null
+    for (const memo of memos) {
+      try {
+        const candidate = pack(swap.instructions, swap.lookupTables, memo)
+        probe.candidatePacketBytes = candidate.bytes.length
+        if (candidate.bytes.length <= PACKET_LIMIT) {
+          packed = candidate
+          break
+        }
+        failure = 'transaction_too_large: ' + candidate.bytes.length + 'B exceeds ' + PACKET_LIMIT + 'B'
+      } catch (err) {
+        failure = 'transaction_too_large: ' + (err instanceof Error ? err.message.slice(0, 80) : 'could not encode')
+      }
+    }
+    if (!packed) continue
+
+    const simulation = await simulateInnerSwap({
+      instructions: swap.instructions,
+      lookupTables: swap.lookupTables,
+      vaultPda,
+      proposerPubkey,
+      blockhash,
+      rpcUrl,
+    })
+    result.innerSimulation = simulation
+    if (!simulation?.ok) {
+      failure = simulation
+        ? 'swap_simulation_failed: ' + simulation.error
+        : 'swap_simulation_unavailable: no RPC could simulate the swap'
+      continue
+    }
+
+    probe.fittedSinglePacket = true
+    probe.reason = 'vault_only_swap_simulated_ok (' + packed.bytes.length + 'B <= ' + PACKET_LIMIT + 'B)'
+    return finish('atomic_jupiter_swap', packed)
+  }
+  probe.reason = failure
+  return block(failure)
 }

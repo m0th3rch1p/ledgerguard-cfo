@@ -2,7 +2,8 @@
 /**
  * LedgerGuard CFO — Live Solana Devnet Verification & Negative Soundness Proof Script
  * 1) Creates a real 2-of-3 Squads v4 Multisig (SQDS4ep65...) on Solana Devnet
- * 2) Runs LedgerGuard's `buildUnsignedSquadsRebalanceAndMemo` (Vault-0-signed rebalance directive + proposalCreate + SHA-256 SPL Memo v2)
+ * 2) Runs LedgerGuard's `buildUnsignedSquadsRebalanceAndMemo` (vault-signed governance memo + proposalCreate + SHA-256 SPL Memo v2).
+ *    Jupiter has no Devnet, so this proves governance, not a swap.
  * 3) Signs with Proposer Member 1 and broadcasts Proposal #1 live on Devnet
  * 4) Negative Soundness Proof: attempts submission from an unauthorized non-member signer and confirms on-chain rejection by SQDS4ep65...
  *
@@ -10,8 +11,19 @@
  */
 import { readFileSync } from 'node:fs'
 import * as multisig from '@sqds/multisig'
-import { Connection, Keypair, LAMPORTS_PER_SOL, VersionedTransaction } from '@solana/web3.js'
-import { buildCanonicalMemoV2, buildUnsignedSquadsRebalanceAndMemo } from '../src/squads-proposal.ts'
+import {
+  Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
+} from '@solana/web3.js'
+import {
+  buildCanonicalMemoV2,
+  buildUnsignedSquadsRebalanceAndMemo,
+  SPL_MEMO_V2_PROGRAM_ID,
+} from '../src/squads-proposal.ts'
 
 const DEVNET_RPC = process.env.SOLANA_DEVNET_RPC_URL || 'https://api.devnet.solana.com'
 const conn = new Connection(DEVNET_RPC, 'confirmed')
@@ -103,11 +115,12 @@ const built = await buildUnsignedSquadsRebalanceAndMemo({
   rpcUrl: DEVNET_RPC,
 })
 
+if (!built.unsignedTransactionBase64) throw new Error(`Proposal not built: ${built.blockedReason}`)
 const vtx = VersionedTransaction.deserialize(Buffer.from(built.unsignedTransactionBase64, 'base64'))
 vtx.sign([member1])
 const propSig = await conn.sendTransaction(vtx)
 await conn.confirmTransaction(propSig, 'confirmed')
-console.log('\n[2/3] Atomic Squads v4 Proposal #1 + Vault-0 Rebalance Directive + SHA-256 SPL Memo v2 CONFIRMED:')
+console.log('\n[2/3] Atomic Squads v4 Proposal #1 + Vault-Signed Governance Memo + SHA-256 SPL Memo v2 CONFIRMED:')
 console.log('  Payload Kind: ', built.proposalPayloadKind)
 console.log('  Vault 0 PDA:  ', built.vaultPda)
 console.log('  Proposal PDA: ', built.proposalPda)
@@ -123,7 +136,32 @@ const badBuilt = await buildUnsignedSquadsRebalanceAndMemo({
   canonicalMemoJson: memo.json,
   rpcUrl: DEVNET_RPC,
 })
-const badVtx = VersionedTransaction.deserialize(Buffer.from(badBuilt.unsignedTransactionBase64, 'base64'))
+console.log('\n  Builder refuses the outsider:', badBuilt.blockedReason)
+
+// The builder won't produce this transaction, so assemble it by hand to show the program rejects it too.
+const latest = await conn.getLatestBlockhash('confirmed')
+const badVtx = new VersionedTransaction(
+  new TransactionMessage({
+    payerKey: outsider.publicKey,
+    recentBlockhash: latest.blockhash,
+    instructions: [
+      multisig.instructions.vaultTransactionCreate({
+        multisigPda,
+        transactionIndex: 2n,
+        creator: outsider.publicKey,
+        vaultIndex: 0,
+        ephemeralSigners: 0,
+        transactionMessage: new TransactionMessage({
+          payerKey: vaultPda,
+          recentBlockhash: latest.blockhash,
+          instructions: [
+            new TransactionInstruction({ programId: SPL_MEMO_V2_PROGRAM_ID, keys: [], data: Buffer.from('outsider') }),
+          ],
+        }),
+      }),
+    ],
+  }).compileToV0Message(),
+)
 badVtx.sign([outsider])
 const sim = await conn.simulateTransaction(badVtx)
 console.log('\n[3/3] Negative Soundness Proof (Non-Member Unauthorized Proposal Rejected On-Chain):')
