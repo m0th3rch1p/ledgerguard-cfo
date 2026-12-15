@@ -8,7 +8,7 @@
   - Dynamic 600×600 SVG CFO Card: `GET https://ledgerguard-mcp.binasta.workers.dev/api/card.svg?wallet=DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT`
   - Solana Actions v2.2 Blink: `GET` & `POST https://ledgerguard-mcp.binasta.workers.dev/api/actions/attest` *(with `X-Action-Version: 2.2`, `X-Blockchain-Ids`, and live 600×600 SVG icon)*
   - Squads v4 Proposal Builder REST: `POST https://ledgerguard-mcp.binasta.workers.dev/api/squads/proposal`
-- **Security Hardening:** Pinned to **`@modelcontextprotocol/sdk@^1.32.2`** (immune to **CVE-2026-25536**), 45s Cloudflare edge caching (`caches.default`), zero private keys ever touch server or prompts, zero competitor feed misattribution.
+- **Security Hardening:** Pinned to **`@modelcontextprotocol/sdk@^1.32.2`** (immune to **CVE-2026-25536**), 45s Cloudflare edge caching (`caches.default`), no key that can spend treasury funds is ever held (see [Why it can't spend](#why-it-cant-spend)), zero competitor feed misattribution.
 - **License:** [MIT](LICENSE)
 - **Demo Video (≤ 3:00):** `[ATTACH_PUBLIC_DEMO_VIDEO_URL]`
 
@@ -23,6 +23,59 @@
 | Institutional CFO Web Verifier (`ledgerguard-mcp.binasta.workers.dev`) | Live MCP Streamable HTTP & Squads v4 CLI Session |
 | :---: | :---: |
 | ![LedgerGuard CFO Web Verifier](docs/screenshots/01-web-verifier-squads.png) | ![LedgerGuard CFO MCP & CLI Proof](docs/screenshots/02-mcp-cli-session.png) |
+
+---
+
+## The Agent Loop
+
+Once configured, the Worker runs one tick every 10 minutes on a Cloudflare cron trigger (`src/agent.ts`). No person and no prompt is involved until it is time to vote.
+
+| What the tick finds | What the agent does |
+|---|---|
+| Treasury inside its policy | Logs the run |
+| Any balance or price missing | Logs `unverified` and takes no new action. It never acts on incomplete figures |
+| Policy broken, first time | Marks it `suspected` and waits for the next tick, so a single bad reading can't trigger a sale |
+| Policy still broken on the next tick | Builds the Jupiter swap, simulates it, files it as a Squads proposal, and sends one Telegram alert with the link |
+| A filing that was interrupted | Looks on chain first. Adopts the proposal if it landed, and files again only once the old transaction has expired |
+| Proposal waiting for votes | Simulates the swap again. If it would now fail, says so once and replaces it after the members reject it |
+| Proposal executed | Audits again. Closes the incident, or files the next part of the sale |
+| Proposal rejected or cancelled | Files nothing new for 24 hours |
+
+The policy has three rules: a minimum stablecoin share, a maximum share for any one asset, and a minimum stablecoin runway. A treasury with under 14 days of history has no reliable burn rate, so runway is reported as insufficient history and only the first two rules apply.
+
+The agent keeps at most one open proposal per vault. It confirms this from the chain as well as from its own memory. Anyone can see what it did at `GET /api/agent/runs` and `GET /api/agent/incidents`, or in the Treasury Agent panel on the home page.
+
+### Why it can't spend
+
+- The agent's key is a Squads member with the **Initiate** permission only. The Squads program itself, not this code, stops it from approving or executing anything.
+- Every tick checks that permission on chain. If the key can also vote or execute, the agent refuses to run.
+- Money moves only after the members reach their normal threshold and execute the proposal in Squads.
+- If the key is stolen, the thief can file unwanted proposals and spend the small SOL balance in the agent's own wallet. They can't move treasury funds. Members should still read every proposal before approving it.
+
+### Set up the agent
+
+Try it first. A dry run audits the treasury and builds the proposal, but signs, sends, alerts and saves nothing. Full token balances need a CoinGecko Analyst key in `.env`. Without one the result is `unverified`.
+
+```bash
+npm run agent -- --once --dry-run --wallet DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT
+```
+
+To run it on a schedule:
+
+1. Create a key for the agent with `solana-keygen new -o agent.json`, and keep that file out of the repository. Send it about 0.02 SOL. Each proposal costs roughly 0.003 SOL in rent.
+2. In Squads, add its address as a member with the **Initiate** permission only.
+3. Run `npx wrangler kv namespace create STATE`, then uncomment the `[[kv_namespaces]]` block in `wrangler.toml` and paste the id.
+4. Set `WATCHLIST` in `wrangler.toml`.
+5. Set the secrets below, then run `npx wrangler deploy`.
+
+| Secret | Purpose | If it is missing |
+|---|---|---|
+| `COINGECKO_PRO_API_KEY` | Balances, prices and transfers | Every tick is `unverified` |
+| `AGENT_KEYPAIR` | Contents of `agent.json`. Signs proposal filings | Alerts only, files nothing |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Where alerts go | Proposals are filed without alerts |
+| `JUPITER_API_KEY` | Higher rate limit for quotes | One request every 2 seconds, so some quotes may be skipped |
+
+Set each one with `npx wrangler secret put <NAME>`. Without the `STATE` namespace the scheduled agent stays idle and the rest of the Worker runs as normal.
 
 ---
 
@@ -47,7 +100,7 @@
 |---|---|---|
 | Vault SPL & Native Balances *(Dec 1 Analyst)* | `GET /api/v3/onchain/wallets/{vault}/balances?networks=solana` | `src/treasury-auditor.ts` |
 | Vault Realized & Unrealized PnL *(Analyst)* | `GET /api/v3/onchain/wallets/{vault}/pnl?networks=solana` | `src/treasury-auditor.ts` |
-| 30-Day SPL Transfer Burn & Runway *(Dec 1 Analyst)* | `GET /api/v3/onchain/networks/solana/wallets/{vault}/transfers?from=...&to=...` | `src/treasury-auditor.ts` |
+| Stablecoin Burn & Runway Over 29 Days *(Dec 1 Analyst)* | `GET /api/v3/onchain/networks/solana/wallets/{vault}/transfers?from=...&to=...` | `src/treasury-auditor.ts` |
 | Second Price Check for Held Tokens `/balances` Could Not Price | `GET /api/v3/simple/token_price/solana` | `src/treasury-auditor.ts` |
 | Token Price, FDV, 24h Volume & DEX Reserves | `GET /api/v3/onchain/networks/solana/tokens/{mint}` | `src/treasury-auditor.ts` |
 | Token GT Security Score & Metadata | `GET /api/v3/onchain/networks/solana/tokens/{mint}/info` | `src/treasury-auditor.ts` |

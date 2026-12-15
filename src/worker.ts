@@ -10,12 +10,12 @@ import { buildUnsignedSquadsRebalanceAndMemo } from './squads-proposal.ts'
 import { draftUnsignedMemoAttestation } from './solana-attest.ts'
 import { renderTokenCardSvg, renderTreasuryCardSvg } from './card-svg.ts'
 import { sampleSolanaNewTokensG4 } from './g4-sentinel.ts'
+import { type AgentEnv, kvStore, readIncidents, readRuns, tick } from './agent.ts'
 
-export interface Env {
-  COINGECKO_PRO_API_KEY?: string
-  JUPITER_API_KEY?: string
-  SOLANA_RPC_URL?: string
+export interface Env extends AgentEnv {
   SOLANA_DEVNET_RPC_URL?: string
+  /** The agent's memory. Without it the scheduled agent stays idle and everything else works. */
+  STATE?: Parameters<typeof kvStore>[0]
 }
 
 const CORS: Record<string, string> = {
@@ -334,7 +334,7 @@ function renderHtml(origin: string, mode: string): string {
       </div>
       <pre class="wrap-cmd" style="max-height:110px;margin-bottom:10px">claude mcp add --transport http ledgerguard-cfo ${origin}/mcp</pre>
       <div style="font-size:12px;color:var(--muted)">
-        Implements <code>initialize</code>, <code>notifications/initialized</code> (<code>202</code>), <code>ping</code>, JSON-RPC 2.0 batch arrays, and 5 grounded CFO tools. Zero private keys touch server or prompts.
+        Implements <code>initialize</code>, <code>notifications/initialized</code> (<code>202</code>), <code>ping</code>, JSON-RPC 2.0 batch arrays, and 5 grounded CFO tools. No key that can spend treasury funds is ever held here.
       </div>
     </div>
   </div>
@@ -359,6 +359,17 @@ function renderHtml(origin: string, mode: string): string {
       </div>
       <pre id="out">Loading live 2-of-3 Mainnet Squads v4 audit...</pre>
     </div>
+  </div>
+
+  <div class="panel" style="margin-top:16px">
+    <div class="panel-head">
+      <span class="panel-title">Treasury Agent</span>
+      <span class="brand-tag" id="agentStatus">LOADING</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
+      Audits each watched treasury on a schedule and files a Squads proposal when its policy is broken on two checks in a row. Members approve and execute. Data: <code>GET /api/agent/runs</code>, <code>GET /api/agent/incidents</code>.
+    </div>
+    <pre id="agentOut" style="max-height:220px">Loading...</pre>
   </div>
 
   <div class="mcp-grid">
@@ -494,6 +505,31 @@ async function runG4(){
   out.textContent = JSON.stringify(d, null, 2);
 }
 
+async function loadAgent(){
+  const status = document.getElementById('agentStatus');
+  const out = document.getElementById('agentOut');
+  try {
+    const r = await fetch('/api/agent/runs');
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    if (!d.configured) {
+      status.textContent = 'NOT RUNNING';
+      out.textContent = 'This deployment has no scheduled agent yet.';
+      return;
+    }
+    const last = d.runs[0];
+    status.textContent = last ? 'LAST RUN ' + new Date(last.startedAt).toLocaleString() : 'NO RUNS YET';
+    out.textContent = d.runs.slice(0, 12).map(run => [
+      new Date(run.startedAt).toLocaleString() + (run.error ? '  ERROR: ' + run.error : ''),
+      ...run.results.map(x => '  ' + x.label + '  ' + x.outcome.toUpperCase() + '  ' + x.detail)
+    ].join('\\n')).join('\\n') || 'The first run has not happened yet.';
+  } catch (e) {
+    status.textContent = 'UNAVAILABLE';
+    out.textContent = 'Could not load agent runs.';
+  }
+}
+
+loadAgent();
 runTreasury();
 </script>
 </body>
@@ -718,6 +754,16 @@ export default {
           tools: MCP_TOOLS.map((t) => t.name),
           attribution: ATTRIBUTION,
         })
+      }
+
+      // Read-only view of the scheduled agent
+      if (request.method === 'GET' && path === '/api/agent/runs') {
+        if (!env.STATE) return jsonRes({ configured: false, runs: [] })
+        return jsonRes({ configured: true, runs: await readRuns(kvStore(env.STATE)) })
+      }
+      if (request.method === 'GET' && path === '/api/agent/incidents') {
+        if (!env.STATE) return jsonRes({ configured: false, open: [], closed: [] })
+        return jsonRes({ configured: true, ...(await readIncidents(kvStore(env.STATE), env)) })
       }
 
       // Dynamic 600x600 SVG CFO Card (powers Solana Actions v2.2 Blink icon + Web Verifier)
@@ -948,5 +994,16 @@ export default {
       const msg = err instanceof Error ? err.message : String(err)
       return jsonRes({ error: msg }, err instanceof NotATreasuryError ? 422 : 500, 0, isActionPath ? ACTIONS_HEADERS : {})
     }
+  },
+
+  /** Cron trigger: one tick of the agent loop. */
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    if (!env.STATE) {
+      console.log('Agent idle: no STATE KV namespace is bound, so it could not remember what it has already filed')
+      return
+    }
+    const run = await tick(env, { dryRun: false, trigger: 'cron', store: kvStore(env.STATE) })
+    for (const r of run.results) console.log(r.label + ': ' + r.outcome + '. ' + r.detail)
+    if (run.error) console.error('Agent run failed: ' + run.error)
   },
 }

@@ -291,8 +291,11 @@ export interface SimulationResult {
 }
 
 /** Simulates without signatures. Returns null when no RPC answered, which callers must not read as success. */
-async function simulateUnsigned(tx: VersionedTransaction, rpcUrl: string): Promise<SimulationResult | null> {
-  const encoded = Buffer.from(tx.serialize()).toString('base64')
+export async function simulateUnsigned(
+  tx: VersionedTransaction | string,
+  rpcUrl: string,
+): Promise<SimulationResult | null> {
+  const encoded = typeof tx === 'string' ? tx : Buffer.from(tx.serialize()).toString('base64')
   for (const url of rpcCandidatesFor(rpcUrl)) {
     try {
       const res = await fetch(url, {
@@ -332,18 +335,20 @@ async function simulateInnerSwap(params: {
   proposerPubkey: PublicKey
   blockhash: string
   rpcUrl: string
-}): Promise<SimulationResult | null> {
-  let result: SimulationResult | null = null
+}): Promise<{ simulation: SimulationResult | null; transactionBase64: string }> {
+  let simulation: SimulationResult | null = null
+  let transactionBase64 = ''
   for (const payerKey of [params.vaultPda, params.proposerPubkey]) {
     const message = new TransactionMessage({
       payerKey,
       recentBlockhash: params.blockhash,
       instructions: params.instructions,
     }).compileToV0Message(params.lookupTables)
-    result = await simulateUnsigned(new VersionedTransaction(message), params.rpcUrl)
-    if (!result || result.ok || !/AccountNotFound|ForFee/.test(result.error ?? '')) return result
+    transactionBase64 = Buffer.from(new VersionedTransaction(message).serialize()).toString('base64')
+    simulation = await simulateUnsigned(transactionBase64, params.rpcUrl)
+    if (!simulation || simulation.ok || !/AccountNotFound|ForFee/.test(simulation.error ?? '')) break
   }
-  return result
+  return { simulation, transactionBase64 }
 }
 
 export interface ParsedJupiterBuild {
@@ -437,6 +442,8 @@ export interface SquadsProposalResult {
     reason: string
   }
   innerSimulation: SimulationResult | null
+  /** The swap on its own, unsigned. Re-simulate it later to see whether the proposal would still execute. */
+  innerSwapBase64: string | null
   /** Simulates filing the proposal. A failure here usually means the proposer needs SOL for rent. */
   createSimulation: SimulationResult | null
   vaultPda: string
@@ -520,6 +527,7 @@ export async function buildUnsignedSquadsRebalanceAndMemo(params: {
       reason: isDevnet ? 'jupiter_has_no_devnet' : 'not_attempted',
     },
     innerSimulation: null,
+    innerSwapBase64: null,
     createSimulation: null,
     vaultPda: vaultPda.toBase58(),
     transactionIndex: nextTxIndex.toString(),
@@ -693,7 +701,7 @@ export async function buildUnsignedSquadsRebalanceAndMemo(params: {
     }
     if (!packed) continue
 
-    const simulation = await simulateInnerSwap({
+    const { simulation, transactionBase64 } = await simulateInnerSwap({
       instructions: swap.instructions,
       lookupTables: swap.lookupTables,
       vaultPda,
@@ -702,6 +710,7 @@ export async function buildUnsignedSquadsRebalanceAndMemo(params: {
       rpcUrl,
     })
     result.innerSimulation = simulation
+    result.innerSwapBase64 = transactionBase64
     if (!simulation?.ok) {
       failure = simulation
         ? 'swap_simulation_failed: ' + simulation.error
