@@ -6,19 +6,17 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 SOLANA_RPC_URL = "https://solana-rpc.publicnode.com"
 SOLANA_DEVNET_RPC_URL = "https://solana-devnet-rpc.publicnode.com"
-# Treasuries the scheduled agent watches, as JSON. Example:
-# WATCHLIST = '[{"multisig":"<SQUADS_MULTISIG>","label":"Demo treasury","policy":{"targetStablePct":30,"maxSingleAssetPct":40}}]'
-WATCHLIST = "[]"
+# Treasuries the scheduled agent watches, as JSON.
+WATCHLIST = '[{"multisig":"DnbuSdzbpezu8zFajVXE6KpCM5zPjjo1pNAnDYyyPjaT","label":"Demo treasury","policy":{"targetStablePct":30,"maxSingleAssetPct":40}}]'
 
 # The agent loop: one tick every 10 minutes. It does nothing until STATE is bound below.
 [triggers]
 crons = ["*/10 * * * *"]
 
-# The agent's memory. Create it once, paste the id, and uncomment:
-#   npx wrangler kv namespace create STATE
-# [[kv_namespaces]]
-# binding = "STATE"
-# id = "<id printed by the command above>"
+# The agent's memory (free Cloudflare KV namespace, created for this Worker).
+[[kv_namespaces]]
+binding = "STATE"
+id = "8a586e029d844e5c95deb05a27fc1e89"
 
 # Secrets, each set with: npx wrangler secret put <NAME>
 #   COINGECKO_PRO_API_KEY, JUPITER_API_KEY, AGENT_KEYPAIR, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
